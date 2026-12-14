@@ -39,6 +39,21 @@ func (m *mockNotifier) Messages() []string {
 	return out
 }
 
+func waitForMessages(t *testing.T, m *mockNotifier, want int) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs := m.Messages()
+		if len(msgs) >= want {
+			return msgs
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	msgs := m.Messages()
+	t.Fatalf("timed out waiting for %d telegram messages, got %d (%v)", want, len(msgs), msgs)
+	return nil
+}
+
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(":memory:")
@@ -64,6 +79,7 @@ func TestAlertEngine_SustainCooldownAndRecovery(t *testing.T) {
 		events = append(events, ev)
 		eventsMu.Unlock()
 	})
+	t.Cleanup(eng.Close)
 
 	mockTG := &mockNotifier{}
 	eng.SetNotifierFactory(func(_, _ string) Notifier {
@@ -128,9 +144,7 @@ func TestAlertEngine_SustainCooldownAndRecovery(t *testing.T) {
 	if len(active) != 1 || active[0] != "CPU cao (94%)" {
 		t.Fatalf("expected [CPU cao (94%%)], got %v", active)
 	}
-	if msgs := mockTG.Messages(); len(msgs) != 1 {
-		t.Fatalf("expected 1 telegram alert at t=30s, got %d (%v)", len(msgs), msgs)
-	}
+	waitForMessages(t, mockTG, 1)
 
 	// 3. Repeat within 15m cooldown does not re-send, keeps ActiveAlerts.
 	active = eng.EvaluateNode(ctx, highCPU, baseTime.Add(5*time.Minute))
@@ -151,10 +165,7 @@ func TestAlertEngine_SustainCooldownAndRecovery(t *testing.T) {
 	if len(active) != 0 {
 		t.Fatalf("expected 0 active alerts after recovery, got %v", active)
 	}
-	msgs := mockTG.Messages()
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 telegram messages (1 alert + 1 recovery), got %d (%v)", len(msgs), msgs)
-	}
+	msgs := waitForMessages(t, mockTG, 2)
 	if !strings.Contains(msgs[1], "Khôi phục") {
 		t.Fatalf("expected recovery message, got %q", msgs[1])
 	}
@@ -191,6 +202,7 @@ func TestAlertEngine_OfflineAndRenewal(t *testing.T) {
 	st := openTestStore(t)
 
 	eng := NewEngine(st, nil)
+	t.Cleanup(eng.Close)
 	mockTG := &mockNotifier{}
 	eng.SetNotifierFactory(func(_, _ string) Notifier { return mockTG })
 
@@ -219,9 +231,7 @@ func TestAlertEngine_OfflineAndRenewal(t *testing.T) {
 	if active[0] != "Máy ngoại tuyến" || active[1] != "Sắp hết hạn trong 3 ngày" {
 		t.Fatalf("unexpected active alert labels: %v", active)
 	}
-	if msgs := mockTG.Messages(); len(msgs) != 2 {
-		t.Fatalf("expected 2 telegram messages, got %d", len(msgs))
-	}
+	waitForMessages(t, mockTG, 2)
 
 	// Node comes back online with high RAM/Disk/Swap and renewal renewed (> 7 days).
 	onlineNode := protocol.NodeView{
@@ -294,5 +304,208 @@ func TestTelegramNotifier_Send(t *testing.T) {
 
 	if err := notifier.Send(ctx, "please fail"); err == nil {
 		t.Fatalf("expected error on non-200 response")
+	}
+}
+
+type blockingNotifier struct {
+	startedCh chan struct{}
+	releaseCh chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	messages  []string
+}
+
+func (b *blockingNotifier) Send(ctx context.Context, text string) error {
+	b.once.Do(func() { close(b.startedCh) })
+	select {
+	case <-b.releaseCh:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	b.mu.Lock()
+	b.messages = append(b.messages, text)
+	b.mu.Unlock()
+	return nil
+}
+
+func TestAlertEngine_AsyncNonBlockingTelegram(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	eng := NewEngine(st, nil)
+	t.Cleanup(eng.Close)
+
+	bn := &blockingNotifier{
+		startedCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+	eng.SetNotifierFactory(func(_, _ string) Notifier { return bn })
+
+	cfg := DefaultAlertConfig()
+	cfg.TelegramEnabled = true
+	cfg.TelegramBotToken = "tok"
+	cfg.TelegramChatID = "chat"
+	if err := eng.SaveConfig(ctx, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	now := time.Unix(1700000000, 0)
+	offlineNode := protocol.NodeView{ID: "node-1", Name: "vps-hanoi", Online: false}
+
+	// EvaluateNode must return immediately even when Telegram Send blocks,
+	// and must not block even when queuing more than channel capacity (64).
+	start := time.Now()
+	for i := 0; i < 80; i++ {
+		n := offlineNode
+		n.ID = "node-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+		eng.EvaluateNode(ctx, n, now)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("EvaluateNode blocked for %v; expected non-blocking async dispatch", elapsed)
+	}
+
+	select {
+	case <-bn.startedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("background worker did not start sending")
+	}
+
+	close(bn.releaseCh)
+	eng.Close()
+
+	bn.mu.Lock()
+	delivered := len(bn.messages)
+	bn.mu.Unlock()
+	if delivered == 0 {
+		t.Fatal("expected at least 1 message delivered after unblocking")
+	}
+}
+
+func TestAlertEngine_RemoveNode(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	eng := NewEngine(st, nil)
+	t.Cleanup(eng.Close)
+
+	mockTG := &mockNotifier{}
+	eng.SetNotifierFactory(func(_, _ string) Notifier { return mockTG })
+
+	cfg := DefaultAlertConfig()
+	cfg.TelegramEnabled = true
+	cfg.TelegramBotToken = "tok"
+	cfg.TelegramChatID = "chat"
+	if err := eng.SaveConfig(ctx, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	t0 := time.Unix(1700000000, 0)
+	eng.EvaluateNode(ctx, protocol.NodeView{ID: "node-1", Name: "vps-hanoi", Online: false}, t0)
+	waitForMessages(t, mockTG, 1)
+
+	// Removing node clears tracked state: coming online should NOT send recovery,
+	// and going offline again within cooldown should fire a new alert.
+	eng.RemoveNode("node-1")
+
+	eng.EvaluateNode(ctx, protocol.NodeView{ID: "node-1", Name: "vps-hanoi", Online: true}, t0.Add(time.Minute))
+	time.Sleep(30 * time.Millisecond)
+	if msgs := mockTG.Messages(); len(msgs) != 1 {
+		t.Fatalf("expected no recovery message after RemoveNode, got %v", msgs)
+	}
+
+	eng.EvaluateNode(ctx, protocol.NodeView{ID: "node-1", Name: "vps-hanoi", Online: false}, t0.Add(2*time.Minute))
+	waitForMessages(t, mockTG, 2)
+}
+
+func TestAlertEngine_EvaluateRenewalAllOfflineNode(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	eng := NewEngine(st, nil)
+	t.Cleanup(eng.Close)
+
+	mockTG := &mockNotifier{}
+	eng.SetNotifierFactory(func(_, _ string) Notifier { return mockTG })
+
+	cfg := DefaultAlertConfig()
+	cfg.TelegramEnabled = true
+	cfg.TelegramBotToken = "tok"
+	cfg.TelegramChatID = "chat"
+	cfg.RenewalWarnDays = 7
+	if err := eng.SaveConfig(ctx, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	offlineExpiring := protocol.NodeView{
+		ID:        "node-1",
+		Name:      "vps-hanoi",
+		Online:    false,
+		ExpiresAt: time.Now().Add(48 * time.Hour).Unix(),
+	}
+
+	eng.EvaluateRenewalAll(ctx, []protocol.NodeView{offlineExpiring})
+	msgs := waitForMessages(t, mockTG, 1)
+	if !strings.Contains(msgs[0], "Sắp hết hạn") {
+		t.Fatalf("expected renewal warning message, got %q", msgs[0])
+	}
+
+	// Verify only renewal event was persisted (not offline event).
+	events, err := st.ListAlertEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListAlertEvents: %v", err)
+	}
+	if len(events) != 1 || events[0].Kind != "renewal" {
+		t.Fatalf("expected 1 renewal alert event, got %+v", events)
+	}
+
+	// Second call within cooldown should not re-send.
+	eng.EvaluateRenewalAll(ctx, []protocol.NodeView{offlineExpiring})
+	time.Sleep(30 * time.Millisecond)
+	if got := len(mockTG.Messages()); got != 1 {
+		t.Fatalf("expected cooldown to suppress duplicate renewal alert, got %d", got)
+	}
+}
+
+func TestAlertEngine_TokenClearVsMasked(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	eng := NewEngine(st, nil)
+	t.Cleanup(eng.Close)
+
+	cfg := DefaultAlertConfig()
+	cfg.TelegramEnabled = true
+	cfg.TelegramBotToken = "real-secret-token"
+	cfg.TelegramChatID = "12345"
+	if err := eng.SaveConfig(ctx, cfg); err != nil {
+		t.Fatalf("SaveConfig initial: %v", err)
+	}
+
+	// Masked token "***" must preserve existing token.
+	cfgMasked := cfg
+	cfgMasked.TelegramBotToken = "***"
+	if err := eng.SaveConfig(ctx, cfgMasked); err != nil {
+		t.Fatalf("SaveConfig masked: %v", err)
+	}
+	loaded, err := eng.LoadConfig(ctx)
+	if err != nil {
+		t.Fatalf("LoadConfig after masked: %v", err)
+	}
+	if loaded.TelegramBotToken != "real-secret-token" {
+		t.Fatalf("expected preserved token, got %q", loaded.TelegramBotToken)
+	}
+
+	// Empty token "" must clear existing token.
+	cfgCleared := cfg
+	cfgCleared.TelegramBotToken = ""
+	if err := eng.SaveConfig(ctx, cfgCleared); err != nil {
+		t.Fatalf("SaveConfig clear: %v", err)
+	}
+	loaded, err = eng.LoadConfig(ctx)
+	if err != nil {
+		t.Fatalf("LoadConfig after clear: %v", err)
+	}
+	if loaded.TelegramBotToken != "" {
+		t.Fatalf("expected cleared token \"\", got %q", loaded.TelegramBotToken)
 	}
 }

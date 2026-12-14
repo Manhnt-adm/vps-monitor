@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/martin/vps-monitor/internal/auth"
+	"github.com/martin/vps-monitor/internal/hub"
 	"github.com/martin/vps-monitor/internal/protocol"
 	"github.com/martin/vps-monitor/internal/store"
 )
@@ -191,8 +192,6 @@ func (s *server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.hub.DisconnectNode(id)
-
 	err := s.st.DeleteNode(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "node not found")
@@ -236,5 +235,73 @@ func (s *server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"agent_token": rawToken,
+	})
+}
+
+func (s *server) handleGetNodeRuntime(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing node id")
+		return
+	}
+
+	if _, ok := s.hub.GetNodeView(id); !ok {
+		writeError(w, http.StatusNotFound, "node not found")
+		return
+	}
+
+	snap, ok := s.hub.GetNodeRuntime(id)
+	if !ok {
+		writeJSON(w, http.StatusOK, protocol.RuntimeSnapshot{})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing node id")
+		return
+	}
+
+	err := s.hub.TriggerAgentUpdate(id)
+	switch {
+	case errors.Is(err, hub.ErrNodeNotFound):
+		writeError(w, http.StatusNotFound, "node not found")
+		return
+	case errors.Is(err, hub.ErrAgentOffline):
+		writeError(w, http.StatusConflict, "agent is offline")
+		return
+	case errors.Is(err, hub.ErrInvalidTargetVersion):
+		writeError(w, http.StatusBadRequest, "master version is not a valid release tag")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "failed to trigger agent update")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"node_id": id,
+	})
+}
+
+func (s *server) handleUpdateAllAgents(w http.ResponseWriter, r *http.Request) {
+	ids, err := s.hub.TriggerUpdateAllAgents()
+	if errors.Is(err, hub.ErrInvalidTargetVersion) {
+		writeError(w, http.StatusBadRequest, "master version is not a valid release tag")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to trigger agent updates")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"node_ids": ids,
+		"count":    len(ids),
 	})
 }

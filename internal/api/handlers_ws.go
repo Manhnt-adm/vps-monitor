@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	wsReadLimit    = 16 * 1024
+	wsReadLimit    = 64 * 1024
 	agentReadGrace = 25 * time.Second
 	uiReadGrace    = 60 * time.Second
 )

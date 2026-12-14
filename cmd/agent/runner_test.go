@@ -46,6 +46,18 @@ func (s *stubCollector) Sample() (protocol.Metrics, error) {
 	}, nil
 }
 
+func (s *stubCollector) CollectRuntime(ctx context.Context) (protocol.RuntimeSnapshot, error) {
+	return protocol.RuntimeSnapshot{
+		CollectedAt: time.Now().Unix(),
+		Capabilities: protocol.RuntimeCapabilities{
+			Processes: true,
+		},
+		Processes: []protocol.ProcessInfo{
+			{PID: 1, Name: "init", State: "S", CPUPercent: 0.1, MemBytes: 1024 * 1024, MemPercent: 0.1, Cmdline: "/sbin/init"},
+		},
+	}, nil
+}
+
 func TestNormalizeWSURL(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -390,4 +402,119 @@ func TestAgentRun_RespondsToServerPingWithPong(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestAgentRun_StreamsRuntimeAndHandlesSelfUpdateCommand(t *testing.T) {
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	var (
+		mu             sync.Mutex
+		runtimeCount   int
+		updateStatuses []protocol.AgentUpdateStatus
+	)
+	gotRuntime := make(chan struct{}, 4)
+	gotFailedUpdate := make(chan protocol.AgentUpdateStatus, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		sentCmd := false
+		for {
+			var msg protocol.AgentMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if err := msg.Validate(); err != nil {
+				t.Errorf("invalid AgentMessage %q: %v", msg.Type, err)
+			}
+			mu.Lock()
+			switch msg.Type {
+			case "runtime":
+				runtimeCount++
+				select {
+				case gotRuntime <- struct{}{}:
+				default:
+				}
+			case "update_status":
+				if msg.UpdateStatus != nil {
+					updateStatuses = append(updateStatuses, *msg.UpdateStatus)
+					if msg.UpdateStatus.State == "failed" {
+						select {
+						case gotFailedUpdate <- *msg.UpdateStatus:
+						default:
+						}
+					}
+				}
+			}
+			mu.Unlock()
+
+			if !sentCmd {
+				sentCmd = true
+				// Send invalid tag so SelfUpdate fails deterministically without network access.
+				_ = conn.WriteJSON(protocol.MasterCommand{
+					Type:          "command",
+					ID:            "cmd-1",
+					Action:        "self_update",
+					TargetVersion: "invalid-tag",
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			MasterURL:       srv.URL,
+			Token:           "valid-token",
+			Version:         "v2.0.0",
+			Interval:        40 * time.Millisecond,
+			RuntimeInterval: 50 * time.Millisecond,
+		}, &stubCollector{})
+	}()
+
+	// Wait for at least 2 runtime frames (initial + ticker) and the failed update_status.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-gotRuntime:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for runtime frame %d", i+1)
+		}
+	}
+
+	select {
+	case st := <-gotFailedUpdate:
+		if st.CommandID != "cmd-1" {
+			t.Errorf("update_status CommandID = %q, want %q", st.CommandID, "cmd-1")
+		}
+		if st.TargetVersion != "invalid-tag" {
+			t.Errorf("update_status TargetVersion = %q, want %q", st.TargetVersion, "invalid-tag")
+		}
+		if st.Error == "" {
+			t.Errorf("expected non-empty error on failed update_status")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for update_status failed frame")
+	}
+
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if runtimeCount < 2 {
+		t.Fatalf("runtimeCount = %d, want >= 2", runtimeCount)
+	}
+	if len(updateStatuses) == 0 {
+		t.Fatal("expected at least 1 update_status frame")
+	}
 }

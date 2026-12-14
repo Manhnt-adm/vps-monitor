@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"strings"
@@ -17,6 +18,7 @@ type Options struct {
 type Collector interface {
 	HostInfo(agentVersion string) (protocol.HostInfo, error)
 	Sample() (protocol.Metrics, error)
+	CollectRuntime(ctx context.Context) (protocol.RuntimeSnapshot, error)
 }
 
 // New returns a platform-appropriate Collector implementation with default options.

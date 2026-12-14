@@ -18,13 +18,14 @@ import (
 )
 
 const (
-	cspHeader         = "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+	cspHeader         = "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:;"
 	permissionsPolicy = "camera=(), microphone=(), geolocation=()"
 	bcryptConcurrency = 2
 )
 
 // Config configures the HTTP/WebSocket API router.
 type Config struct {
+	MasterVersion    string
 	SessionSecret    []byte
 	SessionEpoch     int64
 	ProxyMode        string
@@ -77,10 +78,13 @@ func NewRouter(cfg Config, st *store.Store, h *hub.Hub, limiter *auth.LoginLimit
 
 	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
 	mux.HandleFunc("POST /api/nodes", s.requireAuth(s.handleCreateNode))
+	mux.HandleFunc("POST /api/nodes/update-all-agents", s.requireAuth(s.handleUpdateAllAgents))
 	mux.HandleFunc("PATCH /api/nodes/{id}", s.requireAuth(s.handleUpdateNode))
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.requireAuth(s.handleDeleteNode))
 	mux.HandleFunc("POST /api/nodes/{id}/rotate-token", s.requireAuth(s.handleRotateToken))
 	mux.HandleFunc("GET /api/nodes/{id}/metrics", s.requireAuth(s.handleGetMetrics))
+	mux.HandleFunc("GET /api/nodes/{id}/runtime", s.requireAuth(s.handleGetNodeRuntime))
+	mux.HandleFunc("POST /api/nodes/{id}/update-agent", s.requireAuth(s.handleUpdateAgent))
 
 	mux.HandleFunc("GET /api/settings/alerts", s.requireAuth(s.handleGetAlertSettings))
 	mux.HandleFunc("PUT /api/settings/alerts", s.requireAuth(s.handlePutAlertSettings))
@@ -175,7 +179,10 @@ func (s *server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":         "ok",
+		"master_version": s.cfg.MasterVersion,
+	})
 }
 
 func (s *server) handleStatic(w http.ResponseWriter, r *http.Request) {

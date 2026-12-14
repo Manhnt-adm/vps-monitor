@@ -14,13 +14,17 @@ import (
 	"github.com/martin/vps-monitor/internal/collector"
 )
 
-var version = "dev"
+var (
+	version    = "dev"
+	updateRepo = "Manhnt-adm/vps-monitor"
+)
 
 func main() {
 	var (
 		masterURL   string
 		token       string
 		diskPath    string
+		repo        string
 		interval    time.Duration
 		showVersion bool
 	)
@@ -28,6 +32,7 @@ func main() {
 	flag.StringVar(&masterURL, "master", os.Getenv("VPSMON_MASTER"), "Master server URL (env: VPSMON_MASTER)")
 	flag.StringVar(&token, "token", os.Getenv("VPSMON_TOKEN"), "Agent bearer token (env: VPSMON_TOKEN)")
 	flag.StringVar(&diskPath, "disk-path", os.Getenv("VPSMON_DISK_PATH"), "Disk path to monitor (env: VPSMON_DISK_PATH; auto-detected on Termux/Android)")
+	flag.StringVar(&repo, "update-repo", updateRepo, "GitHub owner/repo for agent self-updates")
 	flag.DurationVar(&interval, "interval", defaultInterval, "Telemetry sampling and push interval")
 	flag.BoolVar(&showVersion, "version", false, "Print agent version and exit")
 	flag.Parse()
@@ -35,6 +40,10 @@ func main() {
 	if showVersion {
 		fmt.Println(version)
 		return
+	}
+
+	if err := CheckPendingUpdateRollback(version); err != nil {
+		log.Printf("pending update rollback check: %v", err)
 	}
 
 	if strings.TrimSpace(masterURL) == "" {
@@ -56,10 +65,11 @@ func main() {
 	defer stop()
 
 	cfg := Config{
-		MasterURL: masterURL,
-		Token:     token,
-		Version:   version,
-		Interval:  interval,
+		MasterURL:  masterURL,
+		Token:      token,
+		Version:    version,
+		UpdateRepo: repo,
+		Interval:   interval,
 	}
 
 	col := collector.NewWithOptions(collector.Options{

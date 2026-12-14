@@ -171,22 +171,33 @@ fi
 
 # Standard Linux systemd installation
 SERVICE_USER="vps-agent"
-BIN_PATH="/usr/local/bin/vps-agent"
+BASE_DIR="/var/lib/vps-agent"
+BIN_DIR="${BASE_DIR}/bin"
+BIN_PATH="${BIN_DIR}/vps-agent"
+LEGACY_BIN_PATH="/usr/local/bin/vps-agent"
 ENV_DIR="/etc/vps-agent"
 ENV_FILE="${ENV_DIR}/env"
 
-echo "[1/4] Installing vps-agent (linux/${ARCH}) atomically to ${BIN_PATH}..."
-TMP_INSTALL="$(mktemp "${BIN_PATH}.XXXXXX")"
-mv -f "${TMP_DIR}/${BIN_NAME}" "${TMP_INSTALL}"
-chmod 0755 "${TMP_INSTALL}"
-chown root:root "${TMP_INSTALL}"
-mv -f "${TMP_INSTALL}" "${BIN_PATH}"
-
-echo "[2/4] Creating non-root system user '${SERVICE_USER}' and env file..."
+echo "[1/4] Creating non-root system user '${SERVICE_USER}' and directories..."
 if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
-mkdir -p "${ENV_DIR}"
+mkdir -p "${BIN_DIR}" "${ENV_DIR}"
+chown "${SERVICE_USER}:${SERVICE_USER}" "${BASE_DIR}" "${BIN_DIR}"
+chmod 0750 "${BASE_DIR}" "${BIN_DIR}"
+
+echo "[2/4] Installing vps-agent (linux/${ARCH}) atomically to ${BIN_PATH}..."
+TMP_INSTALL="$(mktemp "${BIN_PATH}.XXXXXX")"
+mv -f "${TMP_DIR}/${BIN_NAME}" "${TMP_INSTALL}"
+chown "${SERVICE_USER}:${SERVICE_USER}" "${TMP_INSTALL}"
+chmod 0755 "${TMP_INSTALL}"
+mv -f "${TMP_INSTALL}" "${BIN_PATH}"
+
+if [[ -f "${LEGACY_BIN_PATH}" ]]; then
+  echo "Removing legacy v2.0.0 binary at ${LEGACY_BIN_PATH}..."
+  rm -f "${LEGACY_BIN_PATH}"
+fi
+
 {
   printf 'VPSMON_MASTER=%s\n' "${MASTER_URL}"
   printf 'VPSMON_TOKEN=%s\n' "${TOKEN}"
@@ -214,11 +225,12 @@ ExecStart=${BIN_PATH} --interval ${INTERVAL}
 Restart=always
 RestartSec=3
 
-# Hardening (read-only telemetry)
+# Hardening (read-only telemetry + self-update dir)
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+ReadWritePaths=${BASE_DIR}
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 

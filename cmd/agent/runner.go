@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,6 +21,8 @@ import (
 
 const (
 	defaultInterval     = 2 * time.Second
+	runtimeInterval     = 20 * time.Second
+	runtimeTimeout      = 10 * time.Second
 	hostRefreshInterval = 60 * time.Second
 	maxBackoff          = 30 * time.Second
 	authBackoff         = 5 * time.Minute
@@ -27,15 +32,19 @@ const (
 	wsReadLimit         = 16 * 1024
 )
 
+var selfUpdateInFlight atomic.Bool
+
 // ErrUnauthorized indicates the master rejected the agent bearer token with HTTP 401.
 var ErrUnauthorized = errors.New("unauthorized: master rejected agent token (HTTP 401)")
 
 // Config holds runtime settings for the telemetry agent.
 type Config struct {
-	MasterURL string
-	Token     string
-	Version   string
-	Interval  time.Duration
+	MasterURL       string
+	Token           string
+	Version         string
+	UpdateRepo      string
+	Interval        time.Duration
+	RuntimeInterval time.Duration
 }
 
 // NormalizeWSURL converts an HTTP(S) or WS(S) master base URL into the agent WebSocket endpoint URL.
@@ -189,12 +198,57 @@ func streamSession(ctx context.Context, wsURL string, cfg Config, col collector.
 		return err
 	})
 
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+			return fmt.Errorf("set write deadline: %w", err)
+		}
+		if err := conn.WriteJSON(v); err != nil {
+			return fmt.Errorf("write frame: %w", err)
+		}
+		return nil
+	}
+
 	readErrCh := make(chan error, 1)
 	go func() {
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
 				readErrCh <- err
 				return
+			}
+			var cmd protocol.MasterCommand
+			if err := json.Unmarshal(data, &cmd); err != nil {
+				continue
+			}
+			if cmd.Action == "self_update" && (cmd.Type == "" || cmd.Type == "command") {
+				if !selfUpdateInFlight.CompareAndSwap(false, true) {
+					continue
+				}
+				go func(c protocol.MasterCommand) {
+					defer selfUpdateInFlight.Store(false)
+					reportStatus := func(state, errMsg string) {
+						st := protocol.AgentUpdateStatus{
+							CommandID:     c.ID,
+							TargetVersion: c.TargetVersion,
+							State:         state,
+							Error:         errMsg,
+							UpdatedAt:     time.Now().Unix(),
+						}
+						if err := writeJSON(protocol.AgentMessage{
+							Type:         "update_status",
+							TS:           time.Now().Unix(),
+							UpdateStatus: &st,
+						}); err != nil {
+							log.Printf("send update_status (%s): %v", state, err)
+						}
+					}
+					if err := SelfUpdate(ctx, UpdateConfig{Repo: cfg.UpdateRepo}, c.TargetVersion, cfg.Version, reportStatus); err != nil {
+						reportStatus("failed", err.Error())
+					}
+				}(cmd)
 			}
 		}
 	}()
@@ -217,22 +271,43 @@ func streamSession(ctx context.Context, wsURL string, cfg Config, col collector.
 			msg.Host = &host
 		}
 
-		if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-			return fmt.Errorf("set write deadline: %w", err)
+		return writeJSON(msg)
+	}
+
+	sendRuntime := func() error {
+		rCtx, rCancel := context.WithTimeout(ctx, runtimeTimeout)
+		snap, err := col.CollectRuntime(rCtx)
+		rCancel()
+		if err != nil {
+			return fmt.Errorf("collect runtime: %w", err)
 		}
-		if err := conn.WriteJSON(msg); err != nil {
-			return fmt.Errorf("write frame: %w", err)
-		}
-		return nil
+		return writeJSON(protocol.AgentMessage{
+			Type:    "runtime",
+			TS:      time.Now().Unix(),
+			Runtime: &snap,
+		})
 	}
 
 	if err := sendFrame(true); err != nil {
 		return err
 	}
+	if err := ClearUpdateMarker(); err != nil {
+		log.Printf("clear update marker: %v", err)
+	}
+	if err := sendRuntime(); err != nil {
+		log.Printf("initial runtime collect failed: %v", err)
+	}
 	lastHostSent := time.Now()
 
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
+
+	rtInterval := cfg.RuntimeInterval
+	if rtInterval <= 0 {
+		rtInterval = runtimeInterval
+	}
+	runtimeTicker := time.NewTicker(rtInterval)
+	defer runtimeTicker.Stop()
 
 	for {
 		select {
@@ -252,6 +327,10 @@ func streamSession(ctx context.Context, wsURL string, cfg Config, col collector.
 			}
 			if includeHost {
 				lastHostSent = time.Now()
+			}
+		case <-runtimeTicker.C:
+			if err := sendRuntime(); err != nil {
+				log.Printf("runtime collect/send: %v", err)
 			}
 		}
 	}

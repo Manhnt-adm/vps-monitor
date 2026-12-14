@@ -10,8 +10,9 @@ import (
 
 // CPUTimes holds cumulative CPU jiffies parsed from /proc/stat.
 type CPUTimes struct {
-	Idle  uint64
-	Total uint64
+	Idle   uint64
+	IOWait uint64
+	Total  uint64
 }
 
 // ParseProcStat parses the aggregate "cpu" line from /proc/stat.
@@ -30,7 +31,7 @@ func ParseProcStat(content string) (CPUTimes, error) {
 		if limit > 9 {
 			limit = 9
 		}
-		var total, idle uint64
+		var total, idle, iowait uint64
 		for i := 1; i < limit; i++ {
 			v, err := strconv.ParseUint(fields[i], 10, 64)
 			if err != nil {
@@ -38,11 +39,14 @@ func ParseProcStat(content string) (CPUTimes, error) {
 			}
 			total += v
 			// fields[4] is idle, fields[5] is iowait.
-			if i == 4 || i == 5 {
-				idle += v
+			switch i {
+			case 4:
+				idle = v
+			case 5:
+				iowait = v
 			}
 		}
-		return CPUTimes{Idle: idle, Total: total}, nil
+		return CPUTimes{Idle: idle, IOWait: iowait, Total: total}, nil
 	}
 	return CPUTimes{}, errors.New("cpu line not found in /proc/stat")
 }
@@ -55,12 +59,29 @@ func ComputeCPUPercent(prev, curr CPUTimes) float64 {
 	totalDelta := curr.Total - prev.Total
 	var idleDelta uint64
 	if curr.Idle > prev.Idle {
-		idleDelta = curr.Idle - prev.Idle
+		idleDelta += curr.Idle - prev.Idle
+	}
+	if curr.IOWait > prev.IOWait {
+		idleDelta += curr.IOWait - prev.IOWait
 	}
 	if idleDelta >= totalDelta {
 		return 0
 	}
 	pct := float64(totalDelta-idleDelta) / float64(totalDelta) * 100.0
+	return math.Max(0, math.Min(100, pct))
+}
+
+// ComputeCPUIOWaitPercent calculates CPU iowait percentage between two CPUTimes snapshots.
+func ComputeCPUIOWaitPercent(prev, curr CPUTimes) float64 {
+	if curr.Total <= prev.Total || curr.IOWait <= prev.IOWait {
+		return 0
+	}
+	totalDelta := curr.Total - prev.Total
+	iowaitDelta := curr.IOWait - prev.IOWait
+	if iowaitDelta >= totalDelta {
+		return 100
+	}
+	pct := float64(iowaitDelta) / float64(totalDelta) * 100.0
 	return math.Max(0, math.Min(100, pct))
 }
 
@@ -240,4 +261,76 @@ func ParseProcUptime(content string) (uint64, error) {
 		return 0, nil
 	}
 	return uint64(secs), nil
+}
+
+type diskstatEntry struct {
+	name         string
+	readSectors  uint64
+	writeSectors uint64
+}
+
+func isIgnoredBlockDevice(name string) bool {
+	return strings.HasPrefix(name, "loop") ||
+		strings.HasPrefix(name, "ram") ||
+		strings.HasPrefix(name, "zram")
+}
+
+func isPartitionOfPresentDisk(name string, present map[string]bool) bool {
+	noDigits := strings.TrimRight(name, "0123456789")
+	if len(noDigits) == len(name) || noDigits == "" {
+		return false
+	}
+	if present[noDigits] {
+		return true
+	}
+	if strings.HasSuffix(noDigits, "p") && len(noDigits) > 1 {
+		base := noDigits[:len(noDigits)-1]
+		if present[base] {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseProcDiskstats parses /proc/diskstats and sums read/written bytes (512B sectors)
+// across physical block devices, skipping loop*/ram*/zram* and partitions when the whole disk exists.
+func ParseProcDiskstats(content string) (readBytes, writeBytes uint64, err error) {
+	const sectorSize = 512
+
+	var entries []diskstatEntry
+	present := make(map[string]bool)
+
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			continue
+		}
+		name := fields[2]
+		if name == "" || isIgnoredBlockDevice(name) {
+			continue
+		}
+		readSec, parseErr := strconv.ParseUint(fields[5], 10, 64)
+		if parseErr != nil {
+			return 0, 0, fmt.Errorf("parse sectors read for %s: %w", name, parseErr)
+		}
+		writeSec, parseErr := strconv.ParseUint(fields[9], 10, 64)
+		if parseErr != nil {
+			return 0, 0, fmt.Errorf("parse sectors written for %s: %w", name, parseErr)
+		}
+		present[name] = true
+		entries = append(entries, diskstatEntry{
+			name:         name,
+			readSectors:  readSec,
+			writeSectors: writeSec,
+		})
+	}
+
+	for _, e := range entries {
+		if isPartitionOfPresentDisk(e.name, present) {
+			continue
+		}
+		readBytes += e.readSectors * sectorSize
+		writeBytes += e.writeSectors * sectorSize
+	}
+	return readBytes, writeBytes, nil
 }

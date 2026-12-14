@@ -22,13 +22,19 @@ type procCollector struct {
 	hostname  func() (string, error)
 	now       func() time.Time
 
-	mu           sync.Mutex
-	hasPrevCPU   bool
-	prevCPU      CPUTimes
-	hasPrevNet   bool
-	prevRx       uint64
-	prevTx       uint64
-	prevSampleAt time.Time
+	mu                 sync.Mutex
+	hasPrevCPU         bool
+	prevCPU            CPUTimes
+	hasPrevNet         bool
+	prevRx             uint64
+	prevTx             uint64
+	prevSampleAt       time.Time
+	hasPrevDisk        bool
+	prevDiskRead       uint64
+	prevDiskWrite      uint64
+	prevDiskSampleAt   time.Time
+	prevProcTicks      map[int]uint64
+	prevProcTotalTicks uint64
 }
 
 // prime records an initial CPU and network baseline and waits warmup so the
@@ -54,6 +60,18 @@ func (c *procCollector) prime(warmup time.Duration) {
 			c.prevTx = tx
 			c.hasPrevNet = true
 			c.prevSampleAt = now
+			c.mu.Unlock()
+			primed = true
+		}
+	}
+
+	if diskBytes, err := c.readFile("/proc/diskstats"); err == nil {
+		if readB, writeB, parseErr := ParseProcDiskstats(string(diskBytes)); parseErr == nil {
+			c.mu.Lock()
+			c.prevDiskRead = readB
+			c.prevDiskWrite = writeB
+			c.hasPrevDisk = true
+			c.prevDiskSampleAt = now
 			c.mu.Unlock()
 			primed = true
 		}
@@ -122,13 +140,16 @@ func (c *procCollector) Sample() (protocol.Metrics, error) {
 		return protocol.Metrics{}, err
 	}
 
-	loadBytes, err := c.readFile("/proc/loadavg")
-	if err != nil {
-		return protocol.Metrics{}, err
-	}
-	l1, l5, l15, err := ParseProcLoadavg(string(loadBytes))
-	if err != nil {
-		return protocol.Metrics{}, err
+	var l1, l5, l15 float64
+	if loadBytes, err := c.readFile("/proc/loadavg"); err != nil {
+		if !errors.Is(err, os.ErrPermission) {
+			return protocol.Metrics{}, err
+		}
+	} else {
+		l1, l5, l15, err = ParseProcLoadavg(string(loadBytes))
+		if err != nil {
+			return protocol.Metrics{}, err
+		}
 	}
 
 	var (
@@ -148,13 +169,33 @@ func (c *procCollector) Sample() (protocol.Metrics, error) {
 		hasNet = true
 	}
 
-	uptimeBytes, err := c.readFile("/proc/uptime")
-	if err != nil {
-		return protocol.Metrics{}, err
+	var (
+		currDiskRead  uint64
+		currDiskWrite uint64
+		hasDisk       bool
+	)
+	if diskBytes, err := c.readFile("/proc/diskstats"); err != nil {
+		if !errors.Is(err, os.ErrPermission) && !errors.Is(err, os.ErrNotExist) {
+			return protocol.Metrics{}, err
+		}
+	} else {
+		currDiskRead, currDiskWrite, err = ParseProcDiskstats(string(diskBytes))
+		if err != nil {
+			return protocol.Metrics{}, err
+		}
+		hasDisk = true
 	}
-	uptimeSec, err := ParseProcUptime(string(uptimeBytes))
-	if err != nil {
-		return protocol.Metrics{}, err
+
+	var uptimeSec uint64
+	if uptimeBytes, err := c.readFile("/proc/uptime"); err != nil {
+		if !errors.Is(err, os.ErrPermission) {
+			return protocol.Metrics{}, err
+		}
+	} else {
+		uptimeSec, err = ParseProcUptime(string(uptimeBytes))
+		if err != nil {
+			return protocol.Metrics{}, err
+		}
 	}
 
 	disk, err := c.diskUsage(c.diskPath)
@@ -164,10 +205,11 @@ func (c *procCollector) Sample() (protocol.Metrics, error) {
 
 	now := c.now()
 	c.mu.Lock()
-	var cpuPct float64
+	var cpuPct, iowaitPct float64
 	if hasCPU {
 		if c.hasPrevCPU {
 			cpuPct = ComputeCPUPercent(c.prevCPU, currCPU)
+			iowaitPct = ComputeCPUIOWaitPercent(c.prevCPU, currCPU)
 		}
 		c.prevCPU = currCPU
 		c.hasPrevCPU = true
@@ -184,20 +226,35 @@ func (c *procCollector) Sample() (protocol.Metrics, error) {
 		c.prevSampleAt = now
 		c.hasPrevNet = true
 	}
+
+	var diskReadBps, diskWriteBps uint64
+	if hasDisk {
+		if c.hasPrevDisk {
+			elapsed := now.Sub(c.prevDiskSampleAt).Seconds()
+			diskReadBps, diskWriteBps = ComputeNetRates(c.prevDiskRead, c.prevDiskWrite, currDiskRead, currDiskWrite, elapsed)
+		}
+		c.prevDiskRead = currDiskRead
+		c.prevDiskWrite = currDiskWrite
+		c.prevDiskSampleAt = now
+		c.hasPrevDisk = true
+	}
 	c.mu.Unlock()
 
 	return protocol.Metrics{
-		CPUPercent:    cpuPct,
-		MemUsedBytes:  int64(memUsed),
-		SwapUsedBytes: int64(swapUsed),
-		DiskUsedBytes: disk.UsedBytes,
-		Load1:         l1,
-		Load5:         l5,
-		Load15:        l15,
-		NetRxBps:      int64(rxBps),
-		NetTxBps:      int64(txBps),
-		NetRxTotal:    int64(currRx),
-		NetTxTotal:    int64(currTx),
-		UptimeSec:     int64(uptimeSec),
+		CPUPercent:       cpuPct,
+		CPUIOWaitPercent: iowaitPct,
+		MemUsedBytes:     int64(memUsed),
+		SwapUsedBytes:    int64(swapUsed),
+		DiskUsedBytes:    disk.UsedBytes,
+		DiskReadBps:      int64(diskReadBps),
+		DiskWriteBps:     int64(diskWriteBps),
+		Load1:            l1,
+		Load5:            l5,
+		Load15:           l15,
+		NetRxBps:         int64(rxBps),
+		NetTxBps:         int64(txBps),
+		NetRxTotal:       int64(currRx),
+		NetTxTotal:       int64(currTx),
+		UptimeSec:        int64(uptimeSec),
 	}, nil
 }

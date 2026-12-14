@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { BarChart2 } from 'lucide-react';
 import type { MetricPoint, TimeRange } from '../api/client';
 import { formatBps } from '../utils/format';
 
@@ -27,15 +28,33 @@ export function MetricChart({
   range,
   memTotalBytes = 0,
 }: MetricChartProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(420);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const gradId = useId().replace(/:/g, '_');
 
-  const width = 520;
-  const height = 140;
-  const padL = 52;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = Math.floor(el.clientWidth);
+      if (w > 120) setWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
+
+  const height = 148;
+  const padL = 50;
   const padR = 10;
   const padT = 12;
   const padB = 22;
-  const plotW = width - padL - padR;
+  const plotW = Math.max(80, width - padL - padR);
   const plotH = height - padT - padB;
 
   const series = points.map((p) => {
@@ -86,8 +105,13 @@ export function MetricChart({
       .map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`)
       .join(' ');
 
-  const primaryPath =
-    series.length > 0 ? buildPath(series.map((s) => s.primary)) : '';
+  const primaryVals = series.map((s) => s.primary);
+  const primaryPath = series.length > 0 ? buildPath(primaryVals) : '';
+  const areaPath =
+    series.length > 1
+      ? `${primaryPath} L${xAt(series.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} L${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+      : '';
+
   const secondaryPath =
     series.length > 0 && series[0].secondary !== null
       ? buildPath(series.map((s) => s.secondary ?? 0))
@@ -107,20 +131,32 @@ export function MetricChart({
       : null;
 
   const primaryColor =
-    kind === 'net' ? '#10b981' : kind === 'latency' ? '#8b5cf6' : '#3b82f6';
+    kind === 'net' ? '#10b981' : kind === 'latency' ? '#0ea5e9' : '#3b82f6';
+
+  const pickIndexFromClientX = (clientX: number, rect: DOMRect) => {
+    if (series.length === 0) return;
+    const relX = ((clientX - rect.left) / rect.width) * width - padL;
+    const ratio = Math.min(1, Math.max(0, relX / plotW));
+    setHoverIdx(Math.round(ratio * (series.length - 1)));
+  };
 
   return (
-    <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-3">
-      <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="text-xs font-medium text-[var(--text-primary)]">{title}</span>
+    <div
+      ref={containerRef}
+      className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-3"
+    >
+      <div className="flex items-center justify-between gap-2 mb-2 min-h-[18px]">
+        <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+          {title}
+        </span>
         {activePoint ? (
-          <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
+          <div className="flex items-center gap-2.5 text-[11px] font-mono tabular-nums shrink-0">
             <span className="text-[var(--text-muted)]">
               {formatAxisTime(activePoint.ts, range)}
             </span>
             {kind === 'cpu' && (
               <>
-                <span className="text-[#3b82f6]">
+                <span className="text-[#3b82f6] font-medium">
                   TB {activePoint.primary.toFixed(1)}%
                 </span>
                 {activePoint.secondary !== null && (
@@ -131,52 +167,73 @@ export function MetricChart({
               </>
             )}
             {kind === 'ram' && (
-              <span className="text-[#3b82f6]">
+              <span className="text-[#3b82f6] font-medium">
                 {activePoint.primary.toFixed(1)}%
               </span>
             )}
             {kind === 'latency' && (
-              <span className="text-[#8b5cf6]">
+              <span className="text-[#0ea5e9] font-medium">
                 {Math.round(activePoint.primary)} ms
               </span>
             )}
             {kind === 'net' && (
               <>
-                <span className="text-[#10b981]">
-                  VÀO {formatBps(activePoint.primary)}
+                <span className="text-[#10b981] font-medium">
+                  ↓ {formatBps(activePoint.primary)}
                 </span>
                 {activePoint.secondary !== null && (
-                  <span className="text-[#3b82f6]">
-                    RA {formatBps(activePoint.secondary)}
+                  <span className="text-[#3b82f6] font-medium">
+                    ↑ {formatBps(activePoint.secondary)}
                   </span>
                 )}
               </>
             )}
           </div>
         ) : (
-          <span className="text-[11px] font-mono text-[var(--text-muted)]">
-            chưa có dữ liệu
-          </span>
+          <span className="text-[11px] font-mono text-[var(--text-muted)]">--</span>
         )}
       </div>
 
       {series.length === 0 ? (
-        <div className="h-[140px] flex items-center justify-center text-xs text-[var(--text-muted)]">
-          Chưa có mẫu dữ liệu trong khoảng thời gian này.
+        <div className="h-[148px] flex flex-col items-center justify-center gap-1.5 text-xs text-[var(--text-muted)]">
+          <BarChart2 className="w-4 h-4 opacity-50" />
+          <span>Chưa có mẫu dữ liệu trong khoảng thời gian này.</span>
         </div>
       ) : (
         <svg
+          width={width}
+          height={height}
           viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-[140px] select-none overflow-visible"
+          className="w-full h-[148px] select-none overflow-visible touch-pan-y"
           onMouseLeave={() => setHoverIdx(null)}
           onMouseMove={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const relX = ((e.clientX - rect.left) / rect.width) * width - padL;
-            const ratio = Math.min(1, Math.max(0, relX / plotW));
-            const idx = Math.round(ratio * (series.length - 1));
-            setHoverIdx(idx);
+            pickIndexFromClientX(e.clientX, e.currentTarget.getBoundingClientRect());
           }}
+          onTouchStart={(e) => {
+            if (e.touches[0]) {
+              pickIndexFromClientX(
+                e.touches[0].clientX,
+                e.currentTarget.getBoundingClientRect()
+              );
+            }
+          }}
+          onTouchMove={(e) => {
+            if (e.touches[0]) {
+              pickIndexFromClientX(
+                e.touches[0].clientX,
+                e.currentTarget.getBoundingClientRect()
+              );
+            }
+          }}
+          onTouchEnd={() => setHoverIdx(null)}
         >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={primaryColor} stopOpacity="0.20" />
+              <stop offset="100%" stopColor={primaryColor} stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
           {[0, 0.5, 1].map((t) => {
             const y = padT + plotH * (1 - t);
             return (
@@ -195,13 +252,15 @@ export function MetricChart({
                   textAnchor="end"
                   fill="var(--text-muted)"
                   fontSize="9"
-                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  fontFamily="JetBrains Mono, ui-monospace, monospace"
                 >
                   {formatYLabel(maxY * t)}
                 </text>
               </g>
             );
           })}
+
+          {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
 
           {secondaryPath && (
             <path
@@ -219,7 +278,8 @@ export function MetricChart({
               d={primaryPath}
               fill="none"
               stroke={primaryColor}
-              strokeWidth="1.5"
+              strokeWidth="1.6"
+              strokeLinejoin="round"
             />
           )}
 
@@ -236,7 +296,7 @@ export function MetricChart({
               <circle
                 cx={xAt(hoverIdx)}
                 cy={yAt(series[hoverIdx].primary)}
-                r="2.5"
+                r="3"
                 fill={primaryColor}
               />
             </g>
@@ -250,7 +310,7 @@ export function MetricChart({
                 textAnchor="start"
                 fill="var(--text-muted)"
                 fontSize="9"
-                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                fontFamily="JetBrains Mono, ui-monospace, monospace"
               >
                 {formatAxisTime(series[0].ts, range)}
               </text>
@@ -260,7 +320,7 @@ export function MetricChart({
                 textAnchor="end"
                 fill="var(--text-muted)"
                 fontSize="9"
-                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                fontFamily="JetBrains Mono, ui-monospace, monospace"
               >
                 {formatAxisTime(series[series.length - 1].ts, range)}
               </text>

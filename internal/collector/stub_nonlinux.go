@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"time"
@@ -49,5 +50,12 @@ func (c *stubCollector) Sample() (protocol.Metrics, error) {
 		NetRxTotal:    10240000,
 		NetTxTotal:    5120000,
 		UptimeSec:     int64(time.Since(c.startedAt).Seconds()) + 3600,
+	}, nil
+}
+
+func (c *stubCollector) CollectRuntime(_ context.Context) (protocol.RuntimeSnapshot, error) {
+	return protocol.RuntimeSnapshot{
+		CollectedAt:  time.Now().Unix(),
+		Capabilities: protocol.RuntimeCapabilities{},
 	}, nil
 }

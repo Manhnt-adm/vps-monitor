@@ -13,9 +13,12 @@ export interface HostInfo {
 
 export interface Metrics {
   cpu_percent: number;
+  cpu_iowait_percent?: number;
   mem_used_bytes: number;
   swap_used_bytes: number;
   disk_used_bytes: number;
+  disk_read_bps?: number;
+  disk_write_bps?: number;
   load_1: number;
   load_5: number;
   load_15: number;
@@ -24,6 +27,53 @@ export interface Metrics {
   net_rx_total: number;
   net_tx_total: number;
   uptime_sec: number;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  name: string;
+  state: string;
+  cpu_percent: number;
+  mem_bytes: number;
+  mem_percent: number;
+  cmdline: string;
+}
+
+export interface ServiceInfo {
+  name: string;
+  active_state: string;
+  sub_state: string;
+  description: string;
+}
+
+export interface ContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+}
+
+export interface RuntimeCapabilities {
+  systemd: boolean;
+  docker: boolean;
+  processes: boolean;
+}
+
+export interface RuntimeSnapshot {
+  collected_at: number;
+  capabilities: RuntimeCapabilities;
+  processes?: ProcessInfo[];
+  services?: ServiceInfo[];
+  containers?: ContainerInfo[];
+}
+
+export interface AgentUpdateStatus {
+  command_id?: string;
+  target_version?: string;
+  state: 'idle' | 'downloading' | 'verifying' | 'restarting' | 'failed' | string;
+  error?: string;
+  updated_at: number;
 }
 
 export interface NodeView {
@@ -44,6 +94,8 @@ export interface NodeView {
   active_alerts?: string[];
   host?: HostInfo;
   metrics?: Metrics | null;
+  update_status?: AgentUpdateStatus | null;
+  uptime_24h_percent?: number | null;
 }
 
 export interface MetricPoint {
@@ -91,11 +143,15 @@ export interface UIMessage {
     | 'node_created'
     | 'node_updated'
     | 'node_deleted'
-    | 'alert_event';
+    | 'alert_event'
+    | 'agent_update_status';
+  master_version?: string;
   nodes?: NodeView[];
   node?: NodeView;
   node_id?: string;
   alert?: AlertEvent;
+  runtime?: RuntimeSnapshot;
+  update_status?: AgentUpdateStatus;
 }
 
 export type TimeRange = '1h' | '24h' | '7d';
@@ -178,8 +234,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  async me(): Promise<{ authenticated: boolean }> {
-    return request<{ authenticated: boolean }>('/api/auth/me');
+  async me(): Promise<{ authenticated: boolean; master_version?: string }> {
+    return request<{ authenticated: boolean; master_version?: string }>('/api/auth/me');
   },
 
   async login(password: string): Promise<void> {
@@ -257,6 +313,32 @@ export const api = {
     return Array.isArray(data) ? data : data.points ?? [];
   },
 
+  async fetchNodeRuntime(id: string): Promise<RuntimeSnapshot> {
+    return request<RuntimeSnapshot>(
+      `/api/nodes/${encodeURIComponent(id)}/runtime`
+    );
+  },
+
+  async triggerAgentUpdate(
+    id: string
+  ): Promise<{ ok?: boolean; message?: string; command_id?: string }> {
+    return request<{ ok?: boolean; message?: string; command_id?: string }>(
+      `/api/nodes/${encodeURIComponent(id)}/update-agent`,
+      { method: 'POST' }
+    );
+  },
+
+  async triggerUpdateAllAgents(): Promise<{
+    ok?: boolean;
+    triggered?: string[];
+    count?: number;
+  }> {
+    return request<{ ok?: boolean; triggered?: string[]; count?: number }>(
+      '/api/nodes/update-all-agents',
+      { method: 'POST' }
+    );
+  },
+
   async getAlertConfig(): Promise<AlertConfig> {
     return request<AlertConfig>('/api/settings/alerts');
   },
@@ -286,12 +368,13 @@ export const api = {
 export type WSStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 export interface UIWebSocketHandlers {
-  onSnapshot: (nodes: NodeView[]) => void;
+  onSnapshot: (nodes: NodeView[], masterVersion?: string) => void;
   onNodeUpdate: (node: NodeView) => void;
   onNodeCreated?: (node: NodeView) => void;
   onNodeUpdated?: (node: NodeView) => void;
   onNodeDeleted?: (nodeId: string) => void;
   onAlertEvent?: (alert: AlertEvent) => void;
+  onAgentUpdateStatus?: (nodeId: string, status: AgentUpdateStatus) => void;
   onStatusChange: (status: WSStatus) => void;
   onAuthError?: () => void;
 }
@@ -327,7 +410,7 @@ export function connectUIWebSocket(handlers: UIWebSocketHandlers): () => void {
       try {
         const msg = JSON.parse(event.data as string) as UIMessage;
         if (msg.type === 'snapshot' && Array.isArray(msg.nodes)) {
-          handlers.onSnapshot(msg.nodes);
+          handlers.onSnapshot(msg.nodes, msg.master_version);
         } else if (msg.type === 'node_update' && msg.node) {
           handlers.onNodeUpdate(msg.node);
         } else if (msg.type === 'node_created' && msg.node) {
@@ -338,6 +421,12 @@ export function connectUIWebSocket(handlers: UIWebSocketHandlers): () => void {
           handlers.onNodeDeleted?.(msg.node_id);
         } else if (msg.type === 'alert_event' && msg.alert) {
           handlers.onAlertEvent?.(msg.alert);
+        } else if (
+          msg.type === 'agent_update_status' &&
+          msg.node_id &&
+          msg.update_status
+        ) {
+          handlers.onAgentUpdateStatus?.(msg.node_id, msg.update_status);
         }
       } catch {
         // ignore malformed frames
@@ -356,8 +445,6 @@ export function connectUIWebSocket(handlers: UIWebSocketHandlers): () => void {
         return;
       }
 
-      // On unexpected close (e.g. code 1006 after logout or password change),
-      // probe /api/auth/me to detect revoked/expired session cleanly.
       api
         .me()
         .then(() => {

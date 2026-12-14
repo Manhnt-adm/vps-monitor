@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { api, ApiError, type AccentColor, type NodeView } from '../api/client';
 import {
   ACCENT_PALETTE,
   buildInstallCommand,
+  copyTextWithFallback,
   dateInputToUnix,
 } from '../utils/format';
 
@@ -32,6 +33,25 @@ export function AddNodeModal({ open, onClose, onCreated }: AddNodeModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [issuedToken, setIssuedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setName('');
+      setRegion('');
+      setTags('');
+      setAccentColor('emerald');
+      setShowBilling(false);
+      setProvider('');
+      setPrice('');
+      setCurrency('USD');
+      setBillingCycle('monthly');
+      setExpiresDate('');
+      setNotes('');
+      setError(null);
+      setIssuedToken(null);
+      setCopied(false);
+    }
+  }, [open]);
 
   if (!open) return null;
 
@@ -89,11 +109,10 @@ export function AddNodeModal({ open, onClose, onCreated }: AddNodeModalProps) {
 
   const copyCommand = async () => {
     if (!installCmd) return;
-    try {
-      await navigator.clipboard.writeText(installCmd);
+    const ok = await copyTextWithFallback(installCmd);
+    if (ok) {
       setCopied(true);
-    } catch {
-      setCopied(false);
+      window.setTimeout(() => setCopied(false), 2000);
     }
   };
 
@@ -101,7 +120,12 @@ export function AddNodeModal({ open, onClose, onCreated }: AddNodeModalProps) {
     'w-full px-3 py-2 text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 py-6">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 py-6"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) resetAndClose();
+      }}
+    >
       <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl shadow-xl">
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">

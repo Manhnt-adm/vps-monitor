@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sync"
 	"time"
@@ -13,7 +14,11 @@ import (
 	"github.com/martin/vps-monitor/internal/store"
 )
 
-const alertConfigSettingKey = "alert_config"
+const (
+	alertConfigSettingKey = "alert_config"
+	telegramQueueCap      = 64
+	telegramSendTimeout   = 8 * time.Second
+)
 
 // DefaultAlertConfig returns the default global alert thresholds and notification settings.
 func DefaultAlertConfig() protocol.AlertConfig {
@@ -39,6 +44,12 @@ type nodeAlertState struct {
 	conditions map[string]*conditionState
 }
 
+type telegramTask struct {
+	botToken string
+	chatID   string
+	text     string
+}
+
 // Engine evaluates node telemetry against configured thresholds, persists alert events,
 // and dispatches Telegram notifications with sustain, cooldown, and recovery tracking.
 type Engine struct {
@@ -50,17 +61,80 @@ type Engine struct {
 	cfg       protocol.AlertConfig
 	hasConfig bool
 	nodes     map[string]*nodeAlertState
+
+	notifyCh     chan telegramTask
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
 }
 
 // NewEngine creates an Alert Engine backed by st and optional live event callback onEvent.
 func NewEngine(st *store.Store, onEvent func(protocol.AlertEvent)) *Engine {
-	return &Engine{
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	e := &Engine{
 		st:      st,
 		onEvent: onEvent,
 		notifierFactory: func(botToken, chatID string) Notifier {
 			return NewTelegramNotifier(botToken, chatID, nil)
 		},
-		nodes: make(map[string]*nodeAlertState),
+		nodes:        make(map[string]*nodeAlertState),
+		notifyCh:     make(chan telegramTask, telegramQueueCap),
+		workerCtx:    workerCtx,
+		workerCancel: workerCancel,
+	}
+	e.wg.Add(1)
+	go e.notifyWorker()
+	return e
+}
+
+// Close stops the background Telegram notification worker and waits for it to exit.
+func (e *Engine) Close() {
+	e.closeOnce.Do(func() {
+		e.workerCancel()
+		e.wg.Wait()
+	})
+}
+
+// RemoveNode deletes any tracked alert state for nodeID.
+func (e *Engine) RemoveNode(nodeID string) {
+	e.mu.Lock()
+	delete(e.nodes, nodeID)
+	e.mu.Unlock()
+}
+
+func (e *Engine) notifyWorker() {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-e.workerCtx.Done():
+			return
+		case task := <-e.notifyCh:
+			sendCtx, cancel := context.WithTimeout(e.workerCtx, telegramSendTimeout)
+			e.mu.Lock()
+			factory := e.notifierFactory
+			e.mu.Unlock()
+
+			notifier := factory(task.botToken, task.chatID)
+			if err := notifier.Send(sendCtx, task.text); err != nil {
+				log.Printf("[alerts] telegram send failed: %v", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func (e *Engine) enqueueTelegram(botToken, chatID, text string) {
+	select {
+	case <-e.workerCtx.Done():
+		return
+	default:
+	}
+
+	select {
+	case e.notifyCh <- telegramTask{botToken: botToken, chatID: chatID, text: text}:
+	default:
+		log.Printf("[alerts] telegram queue full (cap %d), dropping notification", cap(e.notifyCh))
 	}
 }
 
@@ -106,10 +180,10 @@ func (e *Engine) LoadConfig(ctx context.Context) (protocol.AlertConfig, error) {
 	return cfg, nil
 }
 
-// SaveConfig persists cfg to the store, preserving any existing TelegramBotToken when
-// the incoming token is empty or masked ("***").
+// SaveConfig persists cfg to the store, preserving any existing TelegramBotToken ONLY when
+// the incoming token is masked ("***"). An empty incoming token ("") clears the stored token.
 func (e *Engine) SaveConfig(ctx context.Context, cfg protocol.AlertConfig) error {
-	if cfg.TelegramBotToken == "" || cfg.TelegramBotToken == "***" {
+	if cfg.TelegramBotToken == "***" {
 		existing, err := e.LoadConfig(ctx)
 		if err != nil {
 			return err
@@ -181,15 +255,31 @@ func (e *Engine) EvaluateNode(ctx context.Context, node protocol.NodeView, now t
 		return nil
 	}
 
+	sustainDur := time.Duration(max(cfg.SustainSec, 0)) * time.Second
+	checks := buildConditionChecks(node, cfg, now, sustainDur)
+	return e.applyConditionChecks(ctx, node, cfg, checks, now)
+}
+
+// EvaluateRenewalAll evaluates renewal expiration warnings for all provided nodes
+// (including offline nodes) using the current time.
+func (e *Engine) EvaluateRenewalAll(ctx context.Context, nodes []protocol.NodeView) {
+	cfg := e.getOrLoadConfig(ctx)
+	if !cfg.Enabled {
+		return
+	}
+	now := time.Now()
+	for _, node := range nodes {
+		chk := buildRenewalCheck(node, cfg, now)
+		e.applyConditionChecks(ctx, node, cfg, []conditionCheck{chk}, now)
+	}
+}
+
+func (e *Engine) applyConditionChecks(ctx context.Context, node protocol.NodeView, cfg protocol.AlertConfig, checks []conditionCheck, now time.Time) []string {
 	nodeName := node.Name
 	if nodeName == "" {
 		nodeName = node.ID
 	}
-
-	sustainDur := time.Duration(max(cfg.SustainSec, 0)) * time.Second
 	cooldownDur := time.Duration(max(cfg.CooldownMin, 0)) * time.Minute
-
-	checks := buildConditionChecks(node, cfg, now, sustainDur)
 
 	e.mu.Lock()
 	ns := e.nodes[node.ID]
@@ -254,14 +344,10 @@ func (e *Engine) EvaluateNode(ctx context.Context, node protocol.NodeView, now t
 		}
 	}
 
-	factory := e.notifierFactory
 	onEvent := e.onEvent
 	e.mu.Unlock()
 
-	var notifier Notifier
-	if cfg.TelegramEnabled && cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" && len(pending) > 0 {
-		notifier = factory(cfg.TelegramBotToken, cfg.TelegramChatID)
-	}
+	sendTelegram := cfg.TelegramEnabled && cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" && len(pending) > 0
 
 	for _, item := range pending {
 		ev := item.event
@@ -273,8 +359,8 @@ func (e *Engine) EvaluateNode(ctx context.Context, node protocol.NodeView, now t
 		if onEvent != nil {
 			onEvent(ev)
 		}
-		if notifier != nil {
-			_ = notifier.Send(ctx, item.telegramText)
+		if sendTelegram {
+			e.enqueueTelegram(cfg.TelegramBotToken, cfg.TelegramChatID, item.telegramText)
 		}
 	}
 
@@ -378,6 +464,12 @@ func buildConditionChecks(node protocol.NodeView, cfg protocol.AlertConfig, now 
 	})
 
 	// 3. Renewal warning check
+	checks = append(checks, buildRenewalCheck(node, cfg, now))
+
+	return checks
+}
+
+func buildRenewalCheck(node protocol.NodeView, cfg protocol.AlertConfig, now time.Time) conditionCheck {
 	renewalWarn := false
 	var renewalLabel string
 	if cfg.RenewalWarnDays > 0 && node.ExpiresAt > 0 {
@@ -392,7 +484,7 @@ func buildConditionChecks(node protocol.NodeView, cfg protocol.AlertConfig, now 
 			}
 		}
 	}
-	checks = append(checks, conditionCheck{
+	return conditionCheck{
 		kind:       "renewal",
 		severity:   "warning",
 		breached:   renewalWarn,
@@ -401,7 +493,5 @@ func buildConditionChecks(node protocol.NodeView, cfg protocol.AlertConfig, now 
 		activeText: renewalLabel,
 		alertMsg:   renewalLabel,
 		recoverMsg: "Đã gia hạn VPS",
-	})
-
-	return checks
+	}
 }

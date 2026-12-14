@@ -4,9 +4,13 @@ set -euo pipefail
 REPO="${VPSMON_REPO:-Manhnt-adm/vps-monitor}"
 VERSION="${VPSMON_VERSION:-latest}"
 LISTEN_ADDR="127.0.0.1:8080"
+PROXY_MODE="cloudflare"
 DATA_DIR="/var/lib/vps-master"
+ENV_DIR="/etc/vps-master"
+ENV_FILE="${ENV_DIR}/env"
 BIN_PATH="/usr/local/bin/vps-master"
 SERVICE_USER="vps-master"
+UPGRADE=false
 
 usage() {
   cat <<EOF
@@ -14,6 +18,8 @@ Usage: install-master.sh [options]
   --repo <owner/repo>    GitHub repository (default: ${REPO})
   --version <tag|latest> Release tag or 'latest' (default: ${VERSION})
   --listen <addr>        Listen address (default: ${LISTEN_ADDR})
+  --proxy-mode <mode>    Proxy mode: cloudflare|nginx|direct (default: ${PROXY_MODE})
+  --upgrade              Upgrade binary only and restart service (preserves unit and ${ENV_FILE})
 EOF
 }
 
@@ -22,6 +28,8 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --listen) LISTEN_ADDR="$2"; shift 2 ;;
+    --proxy-mode) PROXY_MODE="$2"; shift 2 ;;
+    --upgrade) UPGRADE=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
   esac
@@ -82,19 +90,47 @@ verify_sha256() {
   echo "SHA-256 verified (${expected_name}: ${actual_hash})."
 }
 
+if [[ "${UPGRADE}" == "true" ]]; then
+  echo "[1/3] Downloading vps-master (linux/${ARCH}) and checksums.txt from ${BASE_URL}..."
+  curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${BIN_NAME}"
+  curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
+  verify_sha256 "${TMP_DIR}/${BIN_NAME}" "${TMP_DIR}/checksums.txt" "${BIN_NAME}"
+  chmod 0755 "${TMP_DIR}/${BIN_NAME}"
+
+  echo "[2/3] Replacing binary atomically at ${BIN_PATH} (preserving unit and ${ENV_FILE})..."
+  TMP_INSTALL="$(mktemp "${BIN_PATH}.XXXXXX")"
+  mv -f "${TMP_DIR}/${BIN_NAME}" "${TMP_INSTALL}"
+  chown root:root "${TMP_INSTALL}"
+  chmod 0755 "${TMP_INSTALL}"
+  mv -f "${TMP_INSTALL}" "${BIN_PATH}"
+
+  echo "[3/3] Restarting vps-master..."
+  systemctl restart vps-master
+  echo "vps-master upgraded successfully."
+  exit 0
+fi
+
 echo "[1/5] Downloading vps-master (linux/${ARCH}) and checksums.txt from ${BASE_URL}..."
 curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${BIN_NAME}"
 curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
 verify_sha256 "${TMP_DIR}/${BIN_NAME}" "${TMP_DIR}/checksums.txt" "${BIN_NAME}"
 chmod 0755 "${TMP_DIR}/${BIN_NAME}"
 
-echo "[2/5] Creating non-root system user '${SERVICE_USER}' and data directory..."
+echo "[2/5] Creating non-root system user '${SERVICE_USER}', data dir, and ${ENV_FILE}..."
 if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
-mkdir -p "${DATA_DIR}"
+mkdir -p "${DATA_DIR}" "${ENV_DIR}"
 chown "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
 chmod 0750 "${DATA_DIR}"
+
+{
+  printf 'LISTEN_ADDR=%s\n' "${LISTEN_ADDR}"
+  printf 'PROXY_MODE=%s\n' "${PROXY_MODE}"
+} >"${ENV_FILE}"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${ENV_DIR}"
+chmod 0700 "${ENV_DIR}"
+chmod 0600 "${ENV_FILE}"
 
 echo "[3/5] Installing binary atomically to ${BIN_PATH}..."
 TMP_INSTALL="$(mktemp "${BIN_PATH}.XXXXXX")"
@@ -114,7 +150,8 @@ Wants=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-ExecStart=${BIN_PATH} --listen ${LISTEN_ADDR} --db ${DATA_DIR}/vps-monitor.db --proxy-mode cloudflare
+EnvironmentFile=${ENV_FILE}
+ExecStart=${BIN_PATH} --listen \${LISTEN_ADDR} --db ${DATA_DIR}/vps-monitor.db --proxy-mode \${PROXY_MODE}
 Restart=on-failure
 RestartSec=3
 

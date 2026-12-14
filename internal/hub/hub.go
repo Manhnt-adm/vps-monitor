@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -17,13 +19,15 @@ import (
 )
 
 const (
-	maxAgentConns     = 200
-	maxUIConns        = 50
-	uiWriteWait       = 5 * time.Second
-	uiSendQueueCap    = 32
-	uiPingInterval    = 25 * time.Second
-	agentPingInterval = 10 * time.Second
-	agentWriteWait    = 5 * time.Second
+	maxAgentConns         = 200
+	maxUIConns            = 50
+	uiWriteWait           = 5 * time.Second
+	uiSendQueueCap        = 32
+	uiPingInterval        = 25 * time.Second
+	agentPingInterval     = 10 * time.Second
+	agentWriteWait        = 5 * time.Second
+	agentSendQueueCap     = 16
+	uptimeRefreshInterval = 5 * time.Minute
 )
 
 var (
@@ -31,18 +35,28 @@ var (
 	ErrMaxAgents = errors.New("hub: maximum agent connections reached")
 	// ErrMaxUIClients is returned when the active UI WebSocket cap is reached.
 	ErrMaxUIClients = errors.New("hub: maximum UI connections reached")
+	// ErrNodeNotFound is returned when the target node does not exist in the hub.
+	ErrNodeNotFound = errors.New("hub: node not found")
+	// ErrAgentOffline is returned when an agent command is sent to an offline node.
+	ErrAgentOffline = errors.New("hub: agent is offline")
+	// ErrInvalidTargetVersion is returned when the master version is not a valid release tag.
+	ErrInvalidTargetVersion = errors.New("hub: master version is not a valid release tag")
 )
 
 type nodeState struct {
-	rec           store.NodeRecord
-	online        bool
-	lastSeenAt    int64
-	lastSeenTime  time.Time
-	lastPersisted time.Time
-	latencyMs     int64
-	host          *protocol.HostInfo
-	metrics       *protocol.Metrics
-	activeAlerts  []string
+	rec             store.NodeRecord
+	online          bool
+	lastSeenAt      int64
+	lastSeenTime    time.Time
+	lastPersisted   time.Time
+	latencyMs       int64
+	host            *protocol.HostInfo
+	metrics         *protocol.Metrics
+	runtime         *protocol.RuntimeSnapshot
+	updateStatus    *protocol.AgentUpdateStatus
+	uptime24h       *float64
+	uptimeUpdatedAt time.Time
+	activeAlerts    []string
 }
 
 func (n *nodeState) toView() protocol.NodeView {
@@ -67,29 +81,44 @@ func (n *nodeState) toView() protocol.NodeView {
 		copy(alertsCopy, n.activeAlerts)
 	}
 
+	var updateStatusCopy *protocol.AgentUpdateStatus
+	if n.updateStatus != nil {
+		u := *n.updateStatus
+		updateStatusCopy = &u
+	}
+
+	var uptimeCopy *float64
+	if n.uptime24h != nil {
+		v := *n.uptime24h
+		uptimeCopy = &v
+	}
+
 	return protocol.NodeView{
-		ID:           n.rec.ID,
-		Name:         n.rec.Name,
-		Region:       n.rec.Region,
-		Tags:         n.rec.Tags,
-		AccentColor:  n.rec.AccentColor,
-		Provider:     n.rec.Provider,
-		Price:        n.rec.Price,
-		Currency:     n.rec.Currency,
-		BillingCycle: n.rec.BillingCycle,
-		ExpiresAt:    n.rec.ExpiresAt,
-		Notes:        n.rec.Notes,
-		Online:       n.online,
-		LastSeenAt:   n.lastSeenAt,
-		LatencyMs:    n.latencyMs,
-		Host:         hostCopy,
-		Metrics:      metricsCopy,
-		ActiveAlerts: alertsCopy,
+		ID:               n.rec.ID,
+		Name:             n.rec.Name,
+		Region:           n.rec.Region,
+		Tags:             n.rec.Tags,
+		AccentColor:      n.rec.AccentColor,
+		Provider:         n.rec.Provider,
+		Price:            n.rec.Price,
+		Currency:         n.rec.Currency,
+		BillingCycle:     n.rec.BillingCycle,
+		ExpiresAt:        n.rec.ExpiresAt,
+		Notes:            n.rec.Notes,
+		Online:           n.online,
+		LastSeenAt:       n.lastSeenAt,
+		LatencyMs:        n.latencyMs,
+		Host:             hostCopy,
+		Metrics:          metricsCopy,
+		UpdateStatus:     updateStatusCopy,
+		Uptime24hPercent: uptimeCopy,
+		ActiveAlerts:     alertsCopy,
 	}
 }
 
 type agentConn struct {
 	conn      *websocket.Conn
+	send      chan []byte
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -97,6 +126,7 @@ type agentConn struct {
 func newAgentConn(conn *websocket.Conn) *agentConn {
 	return &agentConn{
 		conn: conn,
+		send: make(chan []byte, agentSendQueueCap),
 		done: make(chan struct{}),
 	}
 }
@@ -107,9 +137,29 @@ func (a *agentConn) stop() {
 	})
 }
 
-func (a *agentConn) pingLoop() {
+func (a *agentConn) enqueue(data []byte) bool {
+	select {
+	case <-a.done:
+		return false
+	default:
+	}
+	select {
+	case a.send <- data:
+		return true
+	case <-a.done:
+		return false
+	default:
+		return false
+	}
+}
+
+func (a *agentConn) writerLoop() {
 	ticker := time.NewTicker(agentPingInterval)
-	defer ticker.Stop()
+	defer func() {
+		ticker.Stop()
+		a.stop()
+		_ = a.conn.Close()
+	}()
 
 	sendPing := func() bool {
 		payload := []byte(strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -126,6 +176,11 @@ func (a *agentConn) pingLoop() {
 		select {
 		case <-a.done:
 			return
+		case data := <-a.send:
+			_ = a.conn.SetWriteDeadline(time.Now().Add(agentWriteWait))
+			if err := a.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				return
+			}
 		case <-ticker.C:
 			if !sendPing() {
 				return
@@ -204,11 +259,12 @@ type Hub struct {
 	persistInterval time.Duration
 	offlineTimeout  time.Duration
 
-	mu          sync.RWMutex
-	nodes       map[string]*nodeState
-	agents      map[string]*agentConn
-	uiClients   map[*websocket.Conn]*uiClient
-	alertEngine *alerts.Engine
+	mu            sync.RWMutex
+	masterVersion string
+	nodes         map[string]*nodeState
+	agents        map[string]*agentConn
+	uiClients     map[*websocket.Conn]*uiClient
+	alertEngine   *alerts.Engine
 }
 
 // New constructs a Hub backed by st with the given persistence throttle and offline timeout.
@@ -223,6 +279,13 @@ func New(st *store.Store, persistInterval, offlineTimeout time.Duration) *Hub {
 	}
 }
 
+// SetMasterVersion records the running master server version for UI snapshots and agent updates.
+func (h *Hub) SetMasterVersion(v string) {
+	h.mu.Lock()
+	h.masterVersion = v
+	h.mu.Unlock()
+}
+
 // SetAlertEngine attaches an optional alert evaluator to the hub.
 func (h *Hub) SetAlertEngine(engine *alerts.Engine) {
 	h.mu.Lock()
@@ -230,7 +293,7 @@ func (h *Hub) SetAlertEngine(engine *alerts.Engine) {
 	h.mu.Unlock()
 }
 
-// LoadNodes populates the hub's in-memory node map from SQLite.
+// LoadNodes populates the hub's in-memory node map from SQLite and seeds cached 24h uptime.
 func (h *Hub) LoadNodes(ctx context.Context) error {
 	recs, err := h.st.ListNodes(ctx)
 	if err != nil {
@@ -238,7 +301,6 @@ func (h *Hub) LoadNodes(ctx context.Context) error {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for _, rec := range recs {
 		st, exists := h.nodes[rec.ID]
 		if !exists {
@@ -251,12 +313,33 @@ func (h *Hub) LoadNodes(ctx context.Context) error {
 			st.rec = rec
 		}
 	}
+	h.mu.Unlock()
+
+	now := time.Now()
+	nowUnix := now.Unix()
+	for _, rec := range recs {
+		pct, hasData, err := h.st.NodeUptime24h(ctx, rec.ID, nowUnix)
+		if err != nil {
+			continue
+		}
+		h.mu.Lock()
+		if st, ok := h.nodes[rec.ID]; ok {
+			if hasData {
+				v := pct
+				st.uptime24h = &v
+			} else {
+				st.uptime24h = nil
+			}
+			st.uptimeUpdatedAt = now
+		}
+		h.mu.Unlock()
+	}
 	return nil
 }
 
 // RegisterAgent registers an active WebSocket connection for nodeID.
 // It enforces the 200-agent cap, closes any prior connection for the same nodeID,
-// and starts a 10s Ping loop to measure live WebSocket RTT.
+// and starts the writer/ping loop to serialize all WS writes and measure RTT.
 func (h *Hub) RegisterAgent(nodeID string, conn *websocket.Conn) error {
 	ac := newAgentConn(conn)
 
@@ -274,7 +357,7 @@ func (h *Hub) RegisterAgent(nodeID string, conn *websocket.Conn) error {
 		_ = oldAgent.conn.Close()
 	}
 
-	go ac.pingLoop()
+	go ac.writerLoop()
 	return nil
 }
 
@@ -290,20 +373,82 @@ func (h *Hub) RecordAgentLatency(nodeID string, rttMs int64) {
 	h.mu.Unlock()
 }
 
-// HandleAgentMessage updates live state for nodeID, evaluates alerts, broadcasts a node_update
-// to UI clients, and persists host metadata and throttled metric samples to SQLite using
-// the Master clock timestamp.
-func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protocol.AgentMessage, now time.Time) {
-	var (
-		view          protocol.NodeView
-		shouldPersist bool
-		hostToSave    *protocol.HostInfo
-		latencyMs     int64
-		found         bool
-		engine        *alerts.Engine
-	)
+func cloneRuntimeSnapshot(src *protocol.RuntimeSnapshot) *protocol.RuntimeSnapshot {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Processes) > 0 {
+		cp.Processes = make([]protocol.ProcessInfo, len(src.Processes))
+		copy(cp.Processes, src.Processes)
+	}
+	if len(src.Services) > 0 {
+		cp.Services = make([]protocol.ServiceInfo, len(src.Services))
+		copy(cp.Services, src.Services)
+	}
+	if len(src.Containers) > 0 {
+		cp.Containers = make([]protocol.ContainerInfo, len(src.Containers))
+		copy(cp.Containers, src.Containers)
+	}
+	return &cp
+}
 
+// HandleAgentMessage updates live state for nodeID, evaluates alerts, broadcasts updates
+// to UI clients, and persists host metadata and throttled metric samples to SQLite using
+// the Master clock timestamp. Runtime and update_status frames are kept in RAM only.
+func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protocol.AgentMessage, now time.Time) {
 	masterTS := now.Unix()
+
+	if msg.Type == "runtime" {
+		h.mu.Lock()
+		if st, ok := h.nodes[nodeID]; ok {
+			st.online = true
+			st.lastSeenAt = masterTS
+			st.lastSeenTime = now
+			st.rec.LastSeenAt = masterTS
+			st.runtime = cloneRuntimeSnapshot(msg.Runtime)
+		}
+		h.mu.Unlock()
+		return
+	}
+
+	if msg.Type == "update_status" {
+		var statusCopy *protocol.AgentUpdateStatus
+		var found bool
+		h.mu.Lock()
+		if st, ok := h.nodes[nodeID]; ok {
+			found = true
+			st.online = true
+			st.lastSeenAt = masterTS
+			st.lastSeenTime = now
+			st.rec.LastSeenAt = masterTS
+			if msg.UpdateStatus != nil {
+				u := *msg.UpdateStatus
+				st.updateStatus = &u
+				uCopy := u
+				statusCopy = &uCopy
+			}
+		}
+		h.mu.Unlock()
+		if found && statusCopy != nil {
+			h.broadcast(protocol.UIMessage{
+				Type:         "agent_update_status",
+				NodeID:       nodeID,
+				UpdateStatus: statusCopy,
+			})
+		}
+		return
+	}
+
+	var (
+		view                protocol.NodeView
+		shouldPersist       bool
+		shouldRefreshUptime bool
+		hostToSave          *protocol.HostInfo
+		latencyMs           int64
+		found               bool
+		engine              *alerts.Engine
+	)
 
 	h.mu.Lock()
 	engine = h.alertEngine
@@ -327,6 +472,9 @@ func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protoco
 		if st.lastPersisted.IsZero() || now.Sub(st.lastPersisted) >= h.persistInterval {
 			st.lastPersisted = now
 			shouldPersist = true
+		}
+		if st.uptimeUpdatedAt.IsZero() || now.Sub(st.uptimeUpdatedAt) >= uptimeRefreshInterval {
+			shouldRefreshUptime = true
 		}
 		st.rec.LastSeenAt = masterTS
 		view = st.toView()
@@ -359,6 +507,22 @@ func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protoco
 	} else if hostToSave != nil || shouldPersist {
 		if err := h.st.UpdateNodeHostAndSeen(ctx, nodeID, hostToSave, masterTS); err != nil && !errors.Is(err, store.ErrNotFound) {
 			log.Printf("hub: update node host/seen (%s): %v", nodeID, err)
+		}
+	}
+
+	if shouldRefreshUptime {
+		if pct, hasData, err := h.st.NodeUptime24h(ctx, nodeID, masterTS); err == nil {
+			h.mu.Lock()
+			if st, ok := h.nodes[nodeID]; ok {
+				if hasData {
+					v := pct
+					st.uptime24h = &v
+				} else {
+					st.uptime24h = nil
+				}
+				st.uptimeUpdatedAt = now
+			}
+			h.mu.Unlock()
 		}
 	}
 }
@@ -443,9 +607,11 @@ func (h *Hub) DisconnectNode(nodeID string) {
 	}
 }
 
-// RemoveNode removes nodeID from the hub's in-memory state and closes any active agent connection.
+// RemoveNode removes nodeID from the hub's in-memory state, closes any active agent
+// connection without firing an offline alert, and clears alert engine state for nodeID.
 func (h *Hub) RemoveNode(nodeID string) {
 	h.mu.Lock()
+	engine := h.alertEngine
 	ac := h.agents[nodeID]
 	delete(h.agents, nodeID)
 	delete(h.nodes, nodeID)
@@ -455,6 +621,124 @@ func (h *Hub) RemoveNode(nodeID string) {
 		ac.stop()
 		_ = ac.conn.Close()
 	}
+	if engine != nil {
+		engine.RemoveNode(nodeID)
+	}
+}
+
+// GetNodeRuntime returns a copy of the latest in-memory RuntimeSnapshot for nodeID.
+func (h *Hub) GetNodeRuntime(nodeID string) (*protocol.RuntimeSnapshot, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	st, ok := h.nodes[nodeID]
+	if !ok || st.runtime == nil {
+		return nil, false
+	}
+	return cloneRuntimeSnapshot(st.runtime), true
+}
+
+func newCommandID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+// SendAgentCommand queues a MasterCommand onto the active WebSocket writer for nodeID.
+func (h *Hub) SendAgentCommand(nodeID string, cmd protocol.MasterCommand) error {
+	data, err := json.Marshal(cmd)
+	if err != nil {
+		return err
+	}
+
+	h.mu.RLock()
+	_, nodeExists := h.nodes[nodeID]
+	ac := h.agents[nodeID]
+	h.mu.RUnlock()
+
+	if !nodeExists {
+		return ErrNodeNotFound
+	}
+	if ac == nil {
+		return ErrAgentOffline
+	}
+	if !ac.enqueue(data) {
+		return ErrAgentOffline
+	}
+	return nil
+}
+
+// TriggerAgentUpdate sends a self_update command to nodeID targeting the master's version.
+func (h *Hub) TriggerAgentUpdate(nodeID string) error {
+	h.mu.RLock()
+	targetVersion := h.masterVersion
+	_, nodeExists := h.nodes[nodeID]
+	ac := h.agents[nodeID]
+	h.mu.RUnlock()
+
+	if !nodeExists {
+		return ErrNodeNotFound
+	}
+	if !protocol.IsValidReleaseTag(targetVersion) {
+		return ErrInvalidTargetVersion
+	}
+	if ac == nil {
+		return ErrAgentOffline
+	}
+
+	cmd := protocol.MasterCommand{
+		Type:          "command",
+		ID:            newCommandID(),
+		Action:        "self_update",
+		TargetVersion: targetVersion,
+	}
+	return h.SendAgentCommand(nodeID, cmd)
+}
+
+// TriggerUpdateAllAgents dispatches self_update commands staggered 2s apart in a background
+// goroutine to all connected agents whose reported version is older than MasterVersion.
+func (h *Hub) TriggerUpdateAllAgents() ([]string, error) {
+	h.mu.RLock()
+	targetVersion := h.masterVersion
+	if !protocol.IsValidReleaseTag(targetVersion) {
+		h.mu.RUnlock()
+		return nil, ErrInvalidTargetVersion
+	}
+
+	var targets []string
+	for id, ac := range h.agents {
+		if ac == nil {
+			continue
+		}
+		st, ok := h.nodes[id]
+		if !ok {
+			continue
+		}
+		if st.host != nil && st.host.AgentVersion != "" && protocol.CompareSemver(st.host.AgentVersion, targetVersion) >= 0 {
+			continue
+		}
+		targets = append(targets, id)
+	}
+	h.mu.RUnlock()
+
+	sort.Strings(targets)
+	if len(targets) == 0 {
+		return []string{}, nil
+	}
+
+	go func(ids []string) {
+		for i, id := range ids {
+			if i > 0 {
+				time.Sleep(2 * time.Second)
+			}
+			if err := h.TriggerAgentUpdate(id); err != nil {
+				log.Printf("hub: staggered agent update (%s): %v", id, err)
+			}
+		}
+	}(targets)
+
+	return targets, nil
 }
 
 // UpsertNodeMeta inserts or updates static node metadata in the hub.
@@ -522,9 +806,14 @@ func (h *Hub) Snapshot() []protocol.NodeView {
 // starts its bounded non-blocking writer goroutine, and queues the initial snapshot frame.
 func (h *Hub) RegisterUI(conn *websocket.Conn) error {
 	snap := h.Snapshot()
+	h.mu.RLock()
+	mv := h.masterVersion
+	h.mu.RUnlock()
+
 	snapData, err := json.Marshal(protocol.UIMessage{
-		Type:  "snapshot",
-		Nodes: snap,
+		Type:          "snapshot",
+		MasterVersion: mv,
+		Nodes:         snap,
 	})
 	if err != nil {
 		return err

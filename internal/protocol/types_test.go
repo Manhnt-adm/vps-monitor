@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"encoding/json"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -362,5 +364,307 @@ func TestAgentMessage_Validate(t *testing.T) {
 	var nilMsg *AgentMessage
 	if err := nilMsg.Validate(); err == nil {
 		t.Fatalf("expected Validate() error for nil AgentMessage, got nil")
+	}
+}
+
+func TestProtocolV21_MetricsAdditiveFields(t *testing.T) {
+	// Zero additive fields should be omitted for backward compatibility.
+	base := AgentMessage{
+		Type: "metrics",
+		TS:   1765704000,
+		Metrics: &Metrics{
+			CPUPercent: 10.0,
+		},
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("Marshal base failed: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("Unmarshal base map failed: %v", err)
+	}
+	mt := m["metrics"].(map[string]any)
+	for _, omitted := range []string{"cpu_iowait_percent", "disk_read_bps", "disk_write_bps"} {
+		if _, ok := mt[omitted]; ok {
+			t.Fatalf("expected %q to be omitted when zero in %s", omitted, string(raw))
+		}
+	}
+
+	// Non-zero additive fields round-trip cleanly.
+	withIO := AgentMessage{
+		Type: "metrics",
+		TS:   1765704000,
+		Metrics: &Metrics{
+			CPUPercent:       15.0,
+			CPUIOWaitPercent: 3.25,
+			DiskReadBps:      102400,
+			DiskWriteBps:     204800,
+		},
+	}
+	if err := withIO.Validate(); err != nil {
+		t.Fatalf("expected valid metrics with IO fields, got %v", err)
+	}
+	rawIO, err := json.Marshal(withIO)
+	if err != nil {
+		t.Fatalf("Marshal withIO failed: %v", err)
+	}
+	var decoded AgentMessage
+	if err := json.Unmarshal(rawIO, &decoded); err != nil {
+		t.Fatalf("Unmarshal withIO failed: %v", err)
+	}
+	if *decoded.Metrics != *withIO.Metrics {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", decoded.Metrics, withIO.Metrics)
+	}
+
+	// Invalid additive fields are rejected.
+	invalidCases := []struct {
+		name   string
+		mutate func(*Metrics)
+	}{
+		{"negative cpu_iowait_percent", func(mt *Metrics) { mt.CPUIOWaitPercent = -0.1 }},
+		{"cpu_iowait_percent > 100", func(mt *Metrics) { mt.CPUIOWaitPercent = 100.5 }},
+		{"NaN cpu_iowait_percent", func(mt *Metrics) { mt.CPUIOWaitPercent = math.NaN() }},
+		{"negative disk_read_bps", func(mt *Metrics) { mt.DiskReadBps = -1 }},
+		{"negative disk_write_bps", func(mt *Metrics) { mt.DiskWriteBps = -1 }},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := AgentMessage{Type: "metrics", TS: 1765704000, Metrics: &Metrics{CPUPercent: 10}}
+			tc.mutate(msg.Metrics)
+			if err := msg.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestProtocolV21_RuntimeSnapshotAndValidation(t *testing.T) {
+	msg := AgentMessage{
+		Type: "runtime",
+		TS:   1765704000,
+		Runtime: &RuntimeSnapshot{
+			CollectedAt: 1765704000,
+			Capabilities: RuntimeCapabilities{
+				Systemd:   true,
+				Docker:    true,
+				Processes: true,
+			},
+			Processes: []ProcessInfo{
+				{
+					PID:        1234,
+					Name:       "vps-master",
+					State:      "S",
+					CPUPercent: 2.5,
+					MemBytes:   32 * 1024 * 1024,
+					MemPercent: 3.1,
+					Cmdline:    "/usr/local/bin/vps-master --listen :8080",
+				},
+			},
+			Services: []ServiceInfo{
+				{
+					Name:        "vps-master.service",
+					ActiveState: "active",
+					SubState:    "running",
+					Description: "Personal VPS Monitor Master",
+				},
+			},
+			Containers: []ContainerInfo{
+				{
+					ID:     "abc123def456",
+					Name:   "caddy",
+					Image:  "caddy:2-alpine",
+					State:  "running",
+					Status: "Up 3 days",
+				},
+			},
+		},
+	}
+
+	if err := msg.Validate(); err != nil {
+		t.Fatalf("expected valid runtime message, got %v", err)
+	}
+
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal runtime failed: %v", err)
+	}
+	var decoded AgentMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal runtime failed: %v", err)
+	}
+	if decoded.Runtime == nil || len(decoded.Runtime.Processes) != 1 || len(decoded.Runtime.Services) != 1 || len(decoded.Runtime.Containers) != 1 {
+		t.Fatalf("unexpected decoded runtime: %+v", decoded.Runtime)
+	}
+	if !decoded.Runtime.Capabilities.Systemd || !decoded.Runtime.Capabilities.Docker || !decoded.Runtime.Capabilities.Processes {
+		t.Fatalf("capabilities mismatch: %+v", decoded.Runtime.Capabilities)
+	}
+
+	// Nil runtime rejected.
+	if err := (&AgentMessage{Type: "runtime", TS: 1765704000}).Validate(); err == nil {
+		t.Fatal("expected error for nil runtime")
+	}
+
+	// Hard caps enforced.
+	tooManyProcs := make([]ProcessInfo, maxRuntimeProcesses+1)
+	if err := (&AgentMessage{
+		Type:    "runtime",
+		TS:      1765704000,
+		Runtime: &RuntimeSnapshot{Processes: tooManyProcs},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for >25 processes")
+	}
+
+	tooManySvcs := make([]ServiceInfo, maxRuntimeServices+1)
+	if err := (&AgentMessage{
+		Type:    "runtime",
+		TS:      1765704000,
+		Runtime: &RuntimeSnapshot{Services: tooManySvcs},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for >60 services")
+	}
+
+	tooManyCtrs := make([]ContainerInfo, maxRuntimeContainers+1)
+	if err := (&AgentMessage{
+		Type:    "runtime",
+		TS:      1765704000,
+		Runtime: &RuntimeSnapshot{Containers: tooManyCtrs},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for >40 containers")
+	}
+
+	longCmd := strings.Repeat("a", maxCmdlineBytes+1)
+	if err := (&AgentMessage{
+		Type: "runtime",
+		TS:   1765704000,
+		Runtime: &RuntimeSnapshot{
+			Processes: []ProcessInfo{{PID: 99, Cmdline: longCmd}},
+		},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for cmdline > 256 bytes")
+	}
+}
+
+func TestProtocolV21_UpdateStatusCommandAndUI(t *testing.T) {
+	cmd := MasterCommand{
+		Type:          "command",
+		ID:            "cmd-1",
+		Action:        "self_update",
+		TargetVersion: "v2.1.0",
+	}
+	cmdRaw, err := json.Marshal(cmd)
+	if err != nil {
+		t.Fatalf("Marshal MasterCommand failed: %v", err)
+	}
+	var cmdBack MasterCommand
+	if err := json.Unmarshal(cmdRaw, &cmdBack); err != nil {
+		t.Fatalf("Unmarshal MasterCommand failed: %v", err)
+	}
+	if cmdBack != cmd {
+		t.Fatalf("MasterCommand mismatch: got %+v, want %+v", cmdBack, cmd)
+	}
+
+	for _, state := range []string{"idle", "downloading", "verifying", "restarting", "failed"} {
+		msg := AgentMessage{
+			Type: "update_status",
+			TS:   1765704000,
+			UpdateStatus: &AgentUpdateStatus{
+				CommandID:     "cmd-1",
+				TargetVersion: "v2.1.0",
+				State:         state,
+				UpdatedAt:     1765704000,
+			},
+		}
+		if err := msg.Validate(); err != nil {
+			t.Fatalf("expected state %q to be valid, got %v", state, err)
+		}
+	}
+
+	if err := (&AgentMessage{Type: "update_status", TS: 1765704000}).Validate(); err == nil {
+		t.Fatal("expected error for nil update_status")
+	}
+	if err := (&AgentMessage{
+		Type:         "update_status",
+		TS:           1765704000,
+		UpdateStatus: &AgentUpdateStatus{State: "bogus"},
+	}).Validate(); err == nil {
+		t.Fatal("expected error for invalid update_status state")
+	}
+
+	uptime := 99.65
+	ui := UIMessage{
+		Type:          "agent_update_status",
+		MasterVersion: "v2.1.0",
+		NodeID:        "node-1",
+		Nodes: []NodeView{
+			{
+				ID:               "node-1",
+				Uptime24hPercent: &uptime,
+				UpdateStatus: &AgentUpdateStatus{
+					CommandID:     "cmd-1",
+					TargetVersion: "v2.1.0",
+					State:         "restarting",
+					UpdatedAt:     1765704001,
+				},
+			},
+		},
+		UpdateStatus: &AgentUpdateStatus{
+			CommandID:     "cmd-1",
+			TargetVersion: "v2.1.0",
+			State:         "restarting",
+			UpdatedAt:     1765704001,
+		},
+	}
+	uiRaw, err := json.Marshal(ui)
+	if err != nil {
+		t.Fatalf("Marshal UIMessage failed: %v", err)
+	}
+	var uiMap map[string]any
+	if err := json.Unmarshal(uiRaw, &uiMap); err != nil {
+		t.Fatalf("Unmarshal UIMessage map failed: %v", err)
+	}
+	for _, key := range []string{"type", "master_version", "node_id", "nodes", "update_status"} {
+		if _, ok := uiMap[key]; !ok {
+			t.Fatalf("missing UIMessage key %q in %s", key, string(uiRaw))
+		}
+	}
+}
+
+func TestProtocolV21_SemverAndReleaseTag(t *testing.T) {
+	validTags := []string{"v0.0.1", "v2.0.0", "v2.1.0", "v2.1.0-rc.1", "v10.20.30-alpha-1.2"}
+	for _, tag := range validTags {
+		if !IsValidReleaseTag(tag) {
+			t.Fatalf("expected IsValidReleaseTag(%q) = true", tag)
+		}
+	}
+
+	invalidTags := []string{"", "2.1.0", "v2.1", "vv2.1.0", "v2.1.0/", "v2.1.0+meta", "v2.1.0/../evil", "v2.1.0\n"}
+	for _, tag := range invalidTags {
+		if IsValidReleaseTag(tag) {
+			t.Fatalf("expected IsValidReleaseTag(%q) = false", tag)
+		}
+	}
+
+	cmpCases := []struct {
+		a, b string
+		want int
+	}{
+		{"v2.1.0", "2.1.0", 0},
+		{"v2.0.0", "v2.1.0", -1},
+		{"v2.10.0", "v2.2.0", 1},
+		{"v3.0.0", "v2.9.9", 1},
+		{"v2.1.0-rc.1", "v2.1.0", -1},
+		{"v2.1.0", "v2.1.0-rc.1", 1},
+		{"v2.1.0-alpha.1", "v2.1.0-alpha.2", -1},
+		{"v2.1.0-alpha.2", "v2.1.0-alpha.beta", -1},
+		{"v2.1.0-alpha.beta", "v2.1.0-beta", -1},
+		{"v2.1.0-beta", "v2.1.0-rc.1", -1},
+		{"v2.1.0-rc.1", "v2.1.0-rc.1", 0},
+		{"v2.1.0", "dev", 1},
+	}
+	for _, tc := range cmpCases {
+		if got := CompareSemver(tc.a, tc.b); got != tc.want {
+			t.Fatalf("CompareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

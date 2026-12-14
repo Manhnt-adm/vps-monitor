@@ -27,6 +27,7 @@ const (
 	retentionWindow      = 7 * 24 * time.Hour
 	alertRetentionWindow = 30 * 24 * time.Hour
 	pruneInterval        = 1 * time.Hour
+	renewalSweepInterval = 1 * time.Hour
 )
 
 var version = "dev"
@@ -80,9 +81,11 @@ func main() {
 	}
 
 	h := hub.New(st, persistInterval, offlineTimeout)
+	h.SetMasterVersion(version)
 	alertEngine := alerts.NewEngine(st, func(ev protocol.AlertEvent) {
 		h.BroadcastAlert(ev)
 	})
+	defer alertEngine.Close()
 	h.SetAlertEngine(alertEngine)
 
 	if err := h.LoadNodes(ctx); err != nil {
@@ -92,10 +95,12 @@ func main() {
 	pruneOnce(ctx, st, time.Now())
 	go h.RunOfflineSweeper(ctx)
 	go runRetentionPruner(ctx, st)
+	go runRenewalSweeper(ctx, h, alertEngine)
 
 	limiter := auth.NewLoginLimiter(5, 15*time.Minute)
 	agentLimiter := auth.NewTokenFailureLimiter(10, 5*time.Minute)
 	handler := api.NewRouter(api.Config{
+		MasterVersion:    version,
 		SessionSecret:    sessionSecret,
 		SessionEpoch:     sessionEpoch,
 		ProxyMode:        mode,
@@ -162,6 +167,22 @@ func runRetentionPruner(ctx context.Context, st *store.Store) {
 			return
 		case now := <-ticker.C:
 			pruneOnce(ctx, st, now)
+		}
+	}
+}
+
+func runRenewalSweeper(ctx context.Context, h *hub.Hub, engine *alerts.Engine) {
+	engine.EvaluateRenewalAll(ctx, h.Snapshot())
+
+	ticker := time.NewTicker(renewalSweepInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			engine.EvaluateRenewalAll(ctx, h.Snapshot())
 		}
 	}
 }

@@ -585,3 +585,128 @@ func TestStore_PersistSampleAndTouchAndAlerts(t *testing.T) {
 		t.Fatalf("CheckpointWAL: %v", err)
 	}
 }
+
+func TestStore_BatchedPruneMetrics(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const now = int64(1765713600)
+
+	if _, err := st.CreateNode(ctx, "node-batch", "BatchNode", "sg", "", "hash-batch", now-10*86400); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+
+	// Insert 5,500 old rows (> 5,000 batch limit) and 10 recent rows in one transaction.
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO metric_samples (node_id, ts, cpu_percent, mem_used_bytes, swap_used_bytes, disk_used_bytes, load_1, net_rx_bps, net_tx_bps, latency_ms) VALUES (?, ?, 10, 100, 0, 1000, 0.1, 10, 20, 5)`)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	const oldCount = 5500
+	const keepCount = 10
+	cutoff := now - 7*86400
+	for i := 0; i < oldCount; i++ {
+		if _, err := stmt.ExecContext(ctx, "node-batch", cutoff-int64(i+1)); err != nil {
+			t.Fatalf("insert old row %d: %v", i, err)
+		}
+	}
+	for i := 0; i < keepCount; i++ {
+		if _, err := stmt.ExecContext(ctx, "node-batch", cutoff+int64(i)); err != nil {
+			t.Fatalf("insert keep row %d: %v", i, err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatalf("stmt.Close: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+
+	deleted, err := st.PruneMetricsOlderThan(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("PruneMetricsOlderThan: %v", err)
+	}
+	if deleted != oldCount {
+		t.Fatalf("PruneMetricsOlderThan deleted %d, want %d", deleted, oldCount)
+	}
+
+	var remaining int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM metric_samples WHERE node_id = ?`, "node-batch").Scan(&remaining); err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != keepCount {
+		t.Fatalf("remaining = %d, want %d", remaining, keepCount)
+	}
+}
+
+func TestStore_NodeUptime24h(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	// Aligned to 300s boundary.
+	const now = int64(1765713600)
+
+	if _, err := st.CreateNode(ctx, "node-up", "UptimeNode", "sg", "", "hash-up", now-2*86400); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+
+	// 1) No samples -> hasData = false.
+	pct, hasData, err := st.NodeUptime24h(ctx, "node-up", now)
+	if err != nil {
+		t.Fatalf("NodeUptime24h(empty): %v", err)
+	}
+	if hasData || pct != 0 {
+		t.Fatalf("expected (0, false), got (%v, %v)", pct, hasData)
+	}
+
+	// 2) Sample older than 24h -> still hasData = false.
+	if err := st.InsertSample(ctx, "node-up", now-86400-1, protocol.Metrics{CPUPercent: 10}); err != nil {
+		t.Fatalf("InsertSample old: %v", err)
+	}
+	pct, hasData, err = st.NodeUptime24h(ctx, "node-up", now)
+	if err != nil {
+		t.Fatalf("NodeUptime24h(old only): %v", err)
+	}
+	if hasData || pct != 0 {
+		t.Fatalf("expected (0, false) for old-only sample, got (%v, %v)", pct, hasData)
+	}
+
+	// 3) Insert 144 distinct 5-minute buckets (50% of 288) plus a duplicate in bucket 0.
+	for i := 0; i < 144; i++ {
+		ts := now - 86400 + int64(i)*300 + 10
+		if err := st.InsertSample(ctx, "node-up", ts, protocol.Metrics{CPUPercent: 10}); err != nil {
+			t.Fatalf("InsertSample bucket %d: %v", i, err)
+		}
+	}
+	// Duplicate sample in first bucket should not increase bucket count.
+	if err := st.InsertSample(ctx, "node-up", now-86400+20, protocol.Metrics{CPUPercent: 15}); err != nil {
+		t.Fatalf("InsertSample dup: %v", err)
+	}
+	pct, hasData, err = st.NodeUptime24h(ctx, "node-up", now)
+	if err != nil {
+		t.Fatalf("NodeUptime24h(50%%): %v", err)
+	}
+	if !hasData || pct != 50.0 {
+		t.Fatalf("expected (50.0, true), got (%v, %v)", pct, hasData)
+	}
+
+	// 4) Fill remaining 144 buckets -> 100%.
+	for i := 144; i < 288; i++ {
+		ts := now - 86400 + int64(i)*300 + 10
+		if err := st.InsertSample(ctx, "node-up", ts, protocol.Metrics{CPUPercent: 10}); err != nil {
+			t.Fatalf("InsertSample bucket %d: %v", i, err)
+		}
+	}
+	// Even with an extra sample at exact `now` (unaligned boundary), result is capped at 100%.
+	if err := st.InsertSample(ctx, "node-up", now, protocol.Metrics{CPUPercent: 10}); err != nil {
+		t.Fatalf("InsertSample at now: %v", err)
+	}
+	pct, hasData, err = st.NodeUptime24h(ctx, "node-up", now)
+	if err != nil {
+		t.Fatalf("NodeUptime24h(100%%): %v", err)
+	}
+	if !hasData || pct != 100.0 {
+		t.Fatalf("expected (100.0, true), got (%v, %v)", pct, hasData)
+	}
+}

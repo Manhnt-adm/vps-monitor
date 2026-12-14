@@ -11,7 +11,7 @@ export function formatBytes(bytes: number | undefined | null): string {
     val /= 1024;
     idx += 1;
   }
-  const decimals = idx === 0 ? 0 : val >= 100 ? 0 : val >= 10 ? 1 : 1;
+  const decimals = idx === 0 ? 0 : val >= 100 ? 0 : 1;
   return `${val.toFixed(decimals).replace('.', ',')} ${units[idx]}`;
 }
 
@@ -136,6 +136,12 @@ export function statusColor(percent: number): string {
   return '#10b981';
 }
 
+export function statusVarColor(percent: number): string {
+  if (percent >= 90) return 'var(--status-err)';
+  if (percent >= 80) return 'var(--status-warn)';
+  return 'var(--status-ok)';
+}
+
 export function calcPercent(used: number | undefined, total: number | undefined): number {
   if (!used || !total || total <= 0) return 0;
   return Math.min(100, Math.max(0, (used / total) * 100));
@@ -149,8 +155,120 @@ export function parseTags(tags: string | undefined | null): string[] {
     .filter(Boolean);
 }
 
+export function formatVersion(v: string | undefined | null): string {
+  if (!v) return '--';
+  const clean = v.trim().replace(/^v+/i, '');
+  if (!clean) return '--';
+  return `v${clean}`;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: string;
+  valid: boolean;
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  let s = (raw || '').trim().replace(/^v+/i, '');
+  const plusIdx = s.indexOf('+');
+  if (plusIdx >= 0) s = s.slice(0, plusIdx);
+  let pre = '';
+  const dashIdx = s.indexOf('-');
+  if (dashIdx >= 0) {
+    pre = s.slice(dashIdx + 1);
+    s = s.slice(0, dashIdx);
+  }
+  const parts = s.split('.');
+  if (parts.length !== 3) {
+    return { major: 0, minor: 0, patch: 0, pre: '', valid: false };
+  }
+  const major = Number(parts[0]);
+  const minor = Number(parts[1]);
+  const patch = Number(parts[2]);
+  if (
+    !Number.isInteger(major) ||
+    !Number.isInteger(minor) ||
+    !Number.isInteger(patch) ||
+    major < 0 ||
+    minor < 0 ||
+    patch < 0 ||
+    parts.some((p) => p === '' || !/^\d+$/.test(p))
+  ) {
+    return { major: 0, minor: 0, patch: 0, pre: '', valid: false };
+  }
+  return { major, minor, patch, pre, valid: true };
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa.valid && !pb.valid) return a.localeCompare(b);
+  if (!pa.valid) return -1;
+  if (!pb.valid) return 1;
+
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+
+  const ap = pa.pre.split('.');
+  const bp = pb.pre.split('.');
+  const n = Math.min(ap.length, bp.length);
+  for (let i = 0; i < n; i++) {
+    const aNum = /^\d+$/.test(ap[i]);
+    const bNum = /^\d+$/.test(bp[i]);
+    if (aNum && bNum) {
+      const ai = Number(ap[i]);
+      const bi = Number(bp[i]);
+      if (ai !== bi) return ai < bi ? -1 : 1;
+    } else if (aNum && !bNum) {
+      return -1;
+    } else if (!aNum && bNum) {
+      return 1;
+    } else if (ap[i] !== bp[i]) {
+      return ap[i] < bp[i] ? -1 : 1;
+    }
+  }
+  if (ap.length !== bp.length) return ap.length < bp.length ? -1 : 1;
+  return 0;
+}
+
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function buildInstallCommand(origin: string, token: string): string {
-  return `curl -fsSL https://raw.githubusercontent.com/Manhnt-adm/vps-monitor/main/scripts/install-agent.sh | bash -s -- --master ${origin} --token ${token}`;
+  return `curl -fsSL https://raw.githubusercontent.com/Manhnt-adm/vps-monitor/main/scripts/install-agent.sh | sudo bash -s -- --master ${origin} --token ${token}`;
 }
 
 export const ACCENT_PALETTE: Record<

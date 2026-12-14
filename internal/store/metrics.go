@@ -189,21 +189,72 @@ func (s *Store) QueryMetrics(ctx context.Context, nodeID, rangeStr string, now i
 	return points, nil
 }
 
-// PruneMetricsOlderThan deletes metric samples strictly older than cutoffUnix,
-// checkpoints the WAL when rows were removed, and returns the deleted row count.
+// PruneMetricsOlderThan deletes metric samples strictly older than cutoffUnix in batches
+// of 5000, checkpoints the WAL and runs incremental_vacuum when rows were removed, and returns
+// the deleted row count.
 func (s *Store) PruneMetricsOlderThan(ctx context.Context, cutoffUnix int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM metric_samples WHERE ts < ?`, cutoffUnix)
-	if err != nil {
-		return 0, err
-	}
-	deleted, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if deleted > 0 {
-		if err := s.CheckpointWAL(ctx); err != nil {
-			return deleted, err
+	const batchLimit = 5000
+	var totalDeleted int64
+	for {
+		res, err := s.db.ExecContext(
+			ctx,
+			`DELETE FROM metric_samples WHERE rowid IN (SELECT rowid FROM metric_samples WHERE ts < ? LIMIT ?)`,
+			cutoffUnix,
+			batchLimit,
+		)
+		if err != nil {
+			return totalDeleted, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return totalDeleted, err
+		}
+		totalDeleted += affected
+		if affected < batchLimit {
+			break
 		}
 	}
-	return deleted, nil
+	if totalDeleted > 0 {
+		if err := s.CheckpointWAL(ctx); err != nil {
+			return totalDeleted, err
+		}
+		if _, err := s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(200);`); err != nil {
+			return totalDeleted, err
+		}
+	}
+	return totalDeleted, nil
+}
+
+// NodeUptime24h computes the percentage of 5-minute buckets in the last 24 hours
+// that contain at least one metric sample for nodeID.
+// Returns hasData=false when no samples exist in the 24h window.
+func (s *Store) NodeUptime24h(ctx context.Context, nodeID string, now int64) (float64, bool, error) {
+	const (
+		windowSec    = int64(86400)
+		bucketSec    = int64(300)
+		totalBuckets = 288.0
+	)
+	cutoff := now - windowSec
+	var activeBuckets int64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(DISTINCT (ts / ?))
+		 FROM metric_samples
+		 WHERE node_id = ? AND ts >= ? AND ts <= ?`,
+		bucketSec,
+		nodeID,
+		cutoff,
+		now,
+	).Scan(&activeBuckets)
+	if err != nil {
+		return 0, false, err
+	}
+	if activeBuckets <= 0 {
+		return 0, false, nil
+	}
+	pct := (float64(activeBuckets) / totalBuckets) * 100.0
+	if pct > 100.0 {
+		pct = 100.0
+	}
+	return pct, true, nil
 }
