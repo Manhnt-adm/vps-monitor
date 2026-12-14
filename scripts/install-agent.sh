@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${VPSMON_REPO:-lktiep/VPS-mornitor}"
+REPO="${VPSMON_REPO:-Manhnt-adm/vps-monitor}"
 VERSION="${VPSMON_VERSION:-latest}"
 MASTER_URL=""
 TOKEN=""

@@ -64,5 +64,5 @@ export function parseTags(tags: string | undefined | null): string[] {
 }
 
 export function buildInstallCommand(origin: string, token: string): string {
-  return `curl -fsSL https://raw.githubusercontent.com/lktiep/VPS-mornitor/main/scripts/install-agent.sh | bash -s -- --master ${origin} --token ${token}`;
+  return `curl -fsSL https://raw.githubusercontent.com/Manhnt-adm/vps-monitor/main/scripts/install-agent.sh | bash -s -- --master ${origin} --token ${token}`;
 }
