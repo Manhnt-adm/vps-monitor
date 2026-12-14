@@ -1,0 +1,246 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/martin/vps-monitor/internal/protocol"
+)
+
+type stubCollector struct{}
+
+func (s *stubCollector) HostInfo(agentVersion string) (protocol.HostInfo, error) {
+	return protocol.HostInfo{
+		OS:             "linux",
+		Arch:           "arm64",
+		Hostname:       "test-vps",
+		CPUCores:       1,
+		MemTotalBytes:  1024 * 1024 * 1024,
+		SwapTotalBytes: 512 * 1024 * 1024,
+		DiskTotalBytes: 20 * 1024 * 1024 * 1024,
+		AgentVersion:   agentVersion,
+	}, nil
+}
+
+func (s *stubCollector) Sample() (protocol.Metrics, error) {
+	return protocol.Metrics{
+		CPUPercent:    12.5,
+		MemUsedBytes:  256 * 1024 * 1024,
+		SwapUsedBytes: 0,
+		DiskUsedBytes: 2 * 1024 * 1024 * 1024,
+		Load1:         0.15,
+		Load5:         0.10,
+		Load15:        0.05,
+		NetRxBps:      1024,
+		NetTxBps:      2048,
+		NetRxTotal:    100000,
+		NetTxTotal:    200000,
+		UptimeSec:     3600,
+	}, nil
+}
+
+func TestNormalizeWSURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:  "https without trailing slash",
+			input: "https://status.example.com",
+			want:  "wss://status.example.com/api/agent/ws",
+		},
+		{
+			name:  "https with trailing slash",
+			input: "https://status.example.com/",
+			want:  "wss://status.example.com/api/agent/ws",
+		},
+		{
+			name:  "http with host and port",
+			input: "http://127.0.0.1:8080",
+			want:  "ws://127.0.0.1:8080/api/agent/ws",
+		},
+		{
+			name:  "wss scheme preserved",
+			input: "wss://status.example.com",
+			want:  "wss://status.example.com/api/agent/ws",
+		},
+		{
+			name:  "ws scheme with full path preserved",
+			input: "ws://127.0.0.1:8080/api/agent/ws",
+			want:  "ws://127.0.0.1:8080/api/agent/ws",
+		},
+		{
+			name:    "empty url returns error",
+			input:   "",
+			wantErr: true,
+		},
+		{
+			name:    "unsupported scheme returns error",
+			input:   "ftp://example.com",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeWSURL(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NormalizeWSURL(%q) expected error, got %q", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeWSURL(%q) unexpected error: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeWSURL(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNextBackoff(t *testing.T) {
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{attempt: -1, want: 1 * time.Second},
+		{attempt: 0, want: 1 * time.Second},
+		{attempt: 1, want: 2 * time.Second},
+		{attempt: 2, want: 4 * time.Second},
+		{attempt: 3, want: 8 * time.Second},
+		{attempt: 4, want: 16 * time.Second},
+		{attempt: 5, want: 30 * time.Second},
+		{attempt: 6, want: 30 * time.Second},
+		{attempt: 20, want: 30 * time.Second},
+	}
+
+	for _, tc := range tests {
+		got := NextBackoff(tc.attempt)
+		if got != tc.want {
+			t.Errorf("NextBackoff(%d) = %v, want %v", tc.attempt, got, tc.want)
+		}
+	}
+}
+
+func TestAgentRun_StreamsMetricsAndReconnects(t *testing.T) {
+	const testToken = "secret-agent-token-123"
+
+	var (
+		mu          sync.Mutex
+		connCount   int
+		authHeaders []string
+		received    []protocol.AgentMessage
+	)
+
+	secondConnMsg := make(chan struct{})
+	var secondOnce sync.Once
+
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/ws" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		connCount++
+		curConn := connCount
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Logf("upgrade error: %v", err)
+			return
+		}
+		defer conn.Close()
+
+		for {
+			var msg protocol.AgentMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			mu.Lock()
+			received = append(received, msg)
+			mu.Unlock()
+
+			if curConn == 1 {
+				// Drop the first connection after receiving the initial frame to trigger reconnect.
+				return
+			}
+			if curConn >= 2 {
+				secondOnce.Do(func() { close(secondConnMsg) })
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, Config{
+			MasterURL: srv.URL,
+			Token:     testToken,
+			Version:   "v1.0.0-test",
+			Interval:  25 * time.Millisecond,
+		}, &stubCollector{})
+	}()
+
+	select {
+	case <-secondConnMsg:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for agent to reconnect and send metrics")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() returned unexpected error on context cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Run() to stop after context cancel")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if connCount < 2 {
+		t.Fatalf("expected at least 2 connections (initial + reconnect), got %d", connCount)
+	}
+	for i, auth := range authHeaders {
+		if auth != "Bearer "+testToken {
+			t.Errorf("connection %d Authorization = %q, want %q", i+1, auth, "Bearer "+testToken)
+		}
+	}
+	if len(received) < 2 {
+		t.Fatalf("expected at least 2 received messages, got %d", len(received))
+	}
+	for i, m := range received[:2] {
+		if err := m.Validate(); err != nil {
+			t.Errorf("message %d failed Validate(): %v", i, err)
+		}
+		if m.Host == nil {
+			t.Errorf("message %d expected Host info on connect, got nil", i)
+		} else if m.Host.AgentVersion != "v1.0.0-test" {
+			t.Errorf("message %d AgentVersion = %q, want %q", i, m.Host.AgentVersion, "v1.0.0-test")
+		}
+		if m.Metrics == nil {
+			t.Errorf("message %d expected Metrics, got nil", i)
+		}
+	}
+}

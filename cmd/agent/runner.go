@@ -1,0 +1,220 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/martin/vps-monitor/internal/collector"
+	"github.com/martin/vps-monitor/internal/protocol"
+)
+
+const (
+	defaultInterval     = 2 * time.Second
+	hostRefreshInterval = 60 * time.Second
+	maxBackoff          = 30 * time.Second
+	dialTimeout         = 10 * time.Second
+	writeTimeout        = 5 * time.Second
+	wsReadLimit         = 16 * 1024
+)
+
+// Config holds runtime settings for the telemetry agent.
+type Config struct {
+	MasterURL string
+	Token     string
+	Version   string
+	Interval  time.Duration
+}
+
+// NormalizeWSURL converts an HTTP(S) or WS(S) master base URL into the agent WebSocket endpoint URL.
+func NormalizeWSURL(masterURL string) (string, error) {
+	raw := strings.TrimSpace(masterURL)
+	if raw == "" {
+		return "", errors.New("master URL is required")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid master URL: %w", err)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid master URL %q: missing host", masterURL)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	case "wss", "ws":
+		u.Scheme = strings.ToLower(u.Scheme)
+	default:
+		return "", fmt.Errorf("unsupported URL scheme %q: must be http, https, ws, or wss", u.Scheme)
+	}
+
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(cleanPath, "/api/agent/ws") {
+		u.Path = cleanPath + "/api/agent/ws"
+	} else {
+		u.Path = cleanPath
+	}
+
+	return u.String(), nil
+}
+
+// NextBackoff returns the exponential reconnect delay for a zero-based attempt, capped at 30s.
+func NextBackoff(attempt int) time.Duration {
+	if attempt <= 0 {
+		return time.Second
+	}
+	if attempt >= 5 {
+		return maxBackoff
+	}
+	d := time.Second << attempt
+	if d > maxBackoff {
+		return maxBackoff
+	}
+	return d
+}
+
+func jitteredBackoff(attempt int) time.Duration {
+	base := NextBackoff(attempt)
+	// Apply +-20% jitter in [0.8, 1.2).
+	factor := 0.8 + rand.Float64()*0.4
+	return time.Duration(float64(base) * factor)
+}
+
+// Run streams host and telemetry metrics to the master server until ctx is canceled.
+func Run(ctx context.Context, cfg Config, col collector.Collector) error {
+	if col == nil {
+		return errors.New("collector is required")
+	}
+	if strings.TrimSpace(cfg.Token) == "" {
+		return errors.New("agent token is required")
+	}
+	wsURL, err := NormalizeWSURL(cfg.MasterURL)
+	if err != nil {
+		return err
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = defaultInterval
+	}
+
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		sessionStart := time.Now()
+		err := streamSession(ctx, wsURL, cfg, col)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		if time.Since(sessionStart) >= maxBackoff {
+			attempt = 0
+		}
+		wait := jitteredBackoff(attempt)
+		attempt++
+
+		log.Printf("connection closed (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
+func streamSession(ctx context.Context, wsURL string, cfg Config, col collector.Collector) error {
+	dialer := websocket.Dialer{
+		HandshakeTimeout: dialTimeout,
+	}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+cfg.Token)
+
+	conn, _, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", wsURL, err)
+	}
+	defer conn.Close()
+
+	conn.SetReadLimit(wsReadLimit)
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				readErrCh <- err
+				return
+			}
+		}
+	}()
+
+	sendFrame := func(includeHost bool) error {
+		metrics, err := col.Sample()
+		if err != nil {
+			return fmt.Errorf("sample metrics: %w", err)
+		}
+		msg := protocol.AgentMessage{
+			Type:    "metrics",
+			TS:      time.Now().Unix(),
+			Metrics: &metrics,
+		}
+		if includeHost {
+			host, err := col.HostInfo(cfg.Version)
+			if err != nil {
+				return fmt.Errorf("collect host info: %w", err)
+			}
+			msg.Host = &host
+		}
+
+		if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+			return fmt.Errorf("set write deadline: %w", err)
+		}
+		if err := conn.WriteJSON(msg); err != nil {
+			return fmt.Errorf("write frame: %w", err)
+		}
+		return nil
+	}
+
+	if err := sendFrame(true); err != nil {
+		return err
+	}
+	lastHostSent := time.Now()
+
+	ticker := time.NewTicker(cfg.Interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "shutdown"),
+				time.Now().Add(time.Second),
+			)
+			return nil
+		case err := <-readErrCh:
+			return fmt.Errorf("read loop: %w", err)
+		case <-ticker.C:
+			includeHost := time.Since(lastHostSent) >= hostRefreshInterval
+			if err := sendFrame(includeHost); err != nil {
+				return err
+			}
+			if includeHost {
+				lastHostSent = time.Now()
+			}
+		}
+	}
+}

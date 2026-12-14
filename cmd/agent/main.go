@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/martin/vps-monitor/internal/collector"
+)
+
+var version = "dev"
+
+func main() {
+	var (
+		masterURL   string
+		token       string
+		interval    time.Duration
+		showVersion bool
+	)
+
+	flag.StringVar(&masterURL, "master", os.Getenv("VPSMON_MASTER"), "Master server URL (env: VPSMON_MASTER)")
+	flag.StringVar(&token, "token", os.Getenv("VPSMON_TOKEN"), "Agent bearer token (env: VPSMON_TOKEN)")
+	flag.DurationVar(&interval, "interval", defaultInterval, "Telemetry sampling and push interval")
+	flag.BoolVar(&showVersion, "version", false, "Print agent version and exit")
+	flag.Parse()
+
+	if showVersion {
+		fmt.Println(version)
+		return
+	}
+
+	if strings.TrimSpace(masterURL) == "" {
+		fmt.Fprintln(os.Stderr, "error: --master (or VPSMON_MASTER) is required")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if strings.TrimSpace(token) == "" {
+		fmt.Fprintln(os.Stderr, "error: --token (or VPSMON_TOKEN) is required")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if interval <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --interval must be > 0")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg := Config{
+		MasterURL: masterURL,
+		Token:     token,
+		Version:   version,
+		Interval:  interval,
+	}
+
+	if err := Run(ctx, cfg, collector.New()); err != nil {
+		log.Fatalf("vps-agent failed: %v", err)
+	}
+}

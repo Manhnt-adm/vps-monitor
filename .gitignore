@@ -1,0 +1,6 @@
+*.exe
+vps-master
+vps-agent
+*.db*
+web/node_modules/
+tmp-*
