@@ -137,11 +137,102 @@ func TestUIMessage_JSONFields(t *testing.T) {
 	}
 	for _, key := range []string{
 		"ts", "cpu_percent", "cpu_max", "mem_used_bytes",
-		"swap_used_bytes", "disk_used_bytes", "load_1", "net_rx_bps", "net_tx_bps",
+		"swap_used_bytes", "disk_used_bytes", "load_1", "net_rx_bps", "net_tx_bps", "latency_ms",
 	} {
 		if _, ok := ptMap[key]; !ok {
 			t.Fatalf("missing MetricPoint JSON key %q in %s", key, string(ptRaw))
 		}
+	}
+}
+
+func TestProtocolV2_NodeViewAndAlertsJSON(t *testing.T) {
+	node := NodeView{
+		ID:           "node-v2",
+		Name:         "Singapore-01",
+		Region:       "ap-southeast-1",
+		Tags:         "prod,kvm",
+		Online:       true,
+		LastSeenAt:   1765704000,
+		AccentColor:  "emerald",
+		Provider:     "Hetzner",
+		Price:        4.5,
+		Currency:     "EUR",
+		BillingCycle: "monthly",
+		ExpiresAt:    1797240000,
+		Notes:        "Primary proxy",
+		LatencyMs:    42,
+		ActiveAlerts: []string{"CPU cao: 95%"},
+	}
+	raw, err := json.Marshal(node)
+	if err != nil {
+		t.Fatalf("Marshal NodeView failed: %v", err)
+	}
+	var nm map[string]any
+	if err := json.Unmarshal(raw, &nm); err != nil {
+		t.Fatalf("Unmarshal NodeView map failed: %v", err)
+	}
+	for _, key := range []string{
+		"accent_color", "provider", "price", "currency",
+		"billing_cycle", "expires_at", "notes", "latency_ms", "active_alerts",
+	} {
+		if _, ok := nm[key]; !ok {
+			t.Fatalf("missing NodeView JSON key %q in %s", key, string(raw))
+		}
+	}
+
+	ev := &AlertEvent{
+		ID:        7,
+		NodeID:    "node-v2",
+		NodeName:  "Singapore-01",
+		Kind:      "cpu",
+		Severity:  "critical",
+		Message:   "CPU >= 90%",
+		Resolved:  false,
+		CreatedAt: 1765704010,
+	}
+	uiAlert := UIMessage{
+		Type:   "alert_event",
+		NodeID: "node-v2",
+		Alert:  ev,
+	}
+	alertRaw, err := json.Marshal(uiAlert)
+	if err != nil {
+		t.Fatalf("Marshal UIMessage alert_event failed: %v", err)
+	}
+	var am map[string]any
+	if err := json.Unmarshal(alertRaw, &am); err != nil {
+		t.Fatalf("Unmarshal UIMessage alert_event failed: %v", err)
+	}
+	if am["type"] != "alert_event" || am["node_id"] != "node-v2" {
+		t.Fatalf("unexpected UIMessage alert_event fields: %s", string(alertRaw))
+	}
+	if _, ok := am["alert"]; !ok {
+		t.Fatalf("expected alert key in %s", string(alertRaw))
+	}
+
+	cfg := AlertConfig{
+		Enabled:          true,
+		CPUThreshold:     90,
+		RAMThreshold:     85,
+		DiskThreshold:    85,
+		SwapThreshold:    85,
+		SustainSec:       30,
+		CooldownMin:      15,
+		RenewalWarnDays:  7,
+		TelegramEnabled:  true,
+		TelegramBotToken: "123:abc",
+		TelegramChatID:   "-100999",
+	}
+	cfgRaw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("Marshal AlertConfig failed: %v", err)
+	}
+	var cfgBack AlertConfig
+	if err := json.Unmarshal(cfgRaw, &cfgBack); err != nil {
+		t.Fatalf("Unmarshal AlertConfig failed: %v", err)
+	}
+	if cfgBack != cfg {
+		t.Fatalf("AlertConfig round-trip mismatch: got %+v, want %+v", cfgBack, cfg)
 	}
 }
 

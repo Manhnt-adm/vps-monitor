@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { MetricPoint, TimeRange } from '../api/client';
 import { formatBps } from '../utils/format';
 
-export type ChartKind = 'cpu' | 'ram' | 'net';
+export type ChartKind = 'cpu' | 'ram' | 'net' | 'latency';
 
 interface MetricChartProps {
   title: string;
@@ -15,7 +15,7 @@ interface MetricChartProps {
 function formatAxisTime(ts: number, range: TimeRange): string {
   const d = new Date(ts * 1000);
   if (range === '7d') {
-    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:00`;
+    return `${d.getDate()}/${d.getMonth() + 1} ${String(d.getHours()).padStart(2, '0')}:00`;
   }
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
@@ -31,7 +31,7 @@ export function MetricChart({
 
   const width = 520;
   const height = 140;
-  const padL = 48;
+  const padL = 52;
   const padR = 10;
   const padT = 12;
   const padB = 22;
@@ -49,6 +49,9 @@ export function MetricChart({
           : 0;
       return { ts: p.ts, primary: pct, secondary: null };
     }
+    if (kind === 'latency') {
+      return { ts: p.ts, primary: p.latency_ms ?? 0, secondary: null };
+    }
     return { ts: p.ts, primary: p.net_rx_bps, secondary: p.net_tx_bps };
   });
 
@@ -60,6 +63,12 @@ export function MetricChart({
       if (s.secondary !== null && s.secondary > peak) peak = s.secondary;
     }
     maxY = peak * 1.15;
+  } else if (kind === 'latency') {
+    let peak = 50;
+    for (const s of series) {
+      if (s.primary > peak) peak = s.primary;
+    }
+    maxY = Math.ceil(peak * 1.2);
   }
 
   const xAt = (i: number) =>
@@ -86,6 +95,7 @@ export function MetricChart({
 
   const formatYLabel = (val: number) => {
     if (kind === 'net') return formatBps(val);
+    if (kind === 'latency') return `${Math.round(val)} ms`;
     return `${Math.round(val)}%`;
   };
 
@@ -96,23 +106,26 @@ export function MetricChart({
       ? series[series.length - 1]
       : null;
 
+  const primaryColor =
+    kind === 'net' ? '#10b981' : kind === 'latency' ? '#8b5cf6' : '#3b82f6';
+
   return (
-    <div className="bg-[#08090a] border border-white/[0.08] rounded p-3">
+    <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-3">
       <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="text-xs font-medium text-[#d1d5db]">{title}</span>
+        <span className="text-xs font-medium text-[var(--text-primary)]">{title}</span>
         {activePoint ? (
           <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
-            <span className="text-[#6b7280]">
+            <span className="text-[var(--text-muted)]">
               {formatAxisTime(activePoint.ts, range)}
             </span>
             {kind === 'cpu' && (
               <>
                 <span className="text-[#3b82f6]">
-                  avg {activePoint.primary.toFixed(1)}%
+                  TB {activePoint.primary.toFixed(1)}%
                 </span>
                 {activePoint.secondary !== null && (
                   <span className="text-[#f59e0b]">
-                    max {activePoint.secondary.toFixed(1)}%
+                    Đỉnh {activePoint.secondary.toFixed(1)}%
                   </span>
                 )}
               </>
@@ -122,27 +135,34 @@ export function MetricChart({
                 {activePoint.primary.toFixed(1)}%
               </span>
             )}
+            {kind === 'latency' && (
+              <span className="text-[#8b5cf6]">
+                {Math.round(activePoint.primary)} ms
+              </span>
+            )}
             {kind === 'net' && (
               <>
                 <span className="text-[#10b981]">
-                  IN {formatBps(activePoint.primary)}
+                  VÀO {formatBps(activePoint.primary)}
                 </span>
                 {activePoint.secondary !== null && (
                   <span className="text-[#3b82f6]">
-                    OUT {formatBps(activePoint.secondary)}
+                    RA {formatBps(activePoint.secondary)}
                   </span>
                 )}
               </>
             )}
           </div>
         ) : (
-          <span className="text-[11px] font-mono text-[#6b7280]">no data</span>
+          <span className="text-[11px] font-mono text-[var(--text-muted)]">
+            chưa có dữ liệu
+          </span>
         )}
       </div>
 
       {series.length === 0 ? (
-        <div className="h-[140px] flex items-center justify-center text-xs text-[#6b7280]">
-          No samples recorded for this window.
+        <div className="h-[140px] flex items-center justify-center text-xs text-[var(--text-muted)]">
+          Chưa có mẫu dữ liệu trong khoảng thời gian này.
         </div>
       ) : (
         <svg
@@ -166,14 +186,14 @@ export function MetricChart({
                   y1={y}
                   x2={padL + plotW}
                   y2={y}
-                  stroke="rgba(255,255,255,0.06)"
+                  stroke="var(--chart-grid)"
                   strokeWidth="1"
                 />
                 <text
                   x={padL - 6}
                   y={y + 3}
                   textAnchor="end"
-                  fill="#6b7280"
+                  fill="var(--text-muted)"
                   fontSize="9"
                   fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                 >
@@ -198,7 +218,7 @@ export function MetricChart({
             <path
               d={primaryPath}
               fill="none"
-              stroke={kind === 'net' ? '#10b981' : '#3b82f6'}
+              stroke={primaryColor}
               strokeWidth="1.5"
             />
           )}
@@ -210,14 +230,14 @@ export function MetricChart({
                 y1={padT}
                 x2={xAt(hoverIdx)}
                 y2={padT + plotH}
-                stroke="rgba(255,255,255,0.2)"
+                stroke="var(--chart-hover)"
                 strokeWidth="1"
               />
               <circle
                 cx={xAt(hoverIdx)}
                 cy={yAt(series[hoverIdx].primary)}
                 r="2.5"
-                fill={kind === 'net' ? '#10b981' : '#3b82f6'}
+                fill={primaryColor}
               />
             </g>
           )}
@@ -228,7 +248,7 @@ export function MetricChart({
                 x={padL}
                 y={height - 4}
                 textAnchor="start"
-                fill="#6b7280"
+                fill="var(--text-muted)"
                 fontSize="9"
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               >
@@ -238,7 +258,7 @@ export function MetricChart({
                 x={padL + plotW}
                 y={height - 4}
                 textAnchor="end"
-                fill="#6b7280"
+                fill="var(--text-muted)"
                 fontSize="9"
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               >

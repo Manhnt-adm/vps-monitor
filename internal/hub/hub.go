@@ -2,21 +2,28 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/martin/vps-monitor/internal/alerts"
 	"github.com/martin/vps-monitor/internal/protocol"
 	"github.com/martin/vps-monitor/internal/store"
 )
 
 const (
-	maxAgentConns = 200
-	maxUIConns    = 50
-	uiWriteWait   = 5 * time.Second
+	maxAgentConns     = 200
+	maxUIConns        = 50
+	uiWriteWait       = 5 * time.Second
+	uiSendQueueCap    = 32
+	uiPingInterval    = 25 * time.Second
+	agentPingInterval = 10 * time.Second
+	agentWriteWait    = 5 * time.Second
 )
 
 var (
@@ -32,8 +39,10 @@ type nodeState struct {
 	lastSeenAt    int64
 	lastSeenTime  time.Time
 	lastPersisted time.Time
+	latencyMs     int64
 	host          *protocol.HostInfo
 	metrics       *protocol.Metrics
+	activeAlerts  []string
 }
 
 func (n *nodeState) toView() protocol.NodeView {
@@ -52,40 +61,154 @@ func (n *nodeState) toView() protocol.NodeView {
 		metricsCopy = &m
 	}
 
+	var alertsCopy []string
+	if len(n.activeAlerts) > 0 {
+		alertsCopy = make([]string, len(n.activeAlerts))
+		copy(alertsCopy, n.activeAlerts)
+	}
+
 	return protocol.NodeView{
-		ID:         n.rec.ID,
-		Name:       n.rec.Name,
-		Region:     n.rec.Region,
-		Tags:       n.rec.Tags,
-		Online:     n.online,
-		LastSeenAt: n.lastSeenAt,
-		Host:       hostCopy,
-		Metrics:    metricsCopy,
+		ID:           n.rec.ID,
+		Name:         n.rec.Name,
+		Region:       n.rec.Region,
+		Tags:         n.rec.Tags,
+		AccentColor:  n.rec.AccentColor,
+		Provider:     n.rec.Provider,
+		Price:        n.rec.Price,
+		Currency:     n.rec.Currency,
+		BillingCycle: n.rec.BillingCycle,
+		ExpiresAt:    n.rec.ExpiresAt,
+		Notes:        n.rec.Notes,
+		Online:       n.online,
+		LastSeenAt:   n.lastSeenAt,
+		LatencyMs:    n.latencyMs,
+		Host:         hostCopy,
+		Metrics:      metricsCopy,
+		ActiveAlerts: alertsCopy,
+	}
+}
+
+type agentConn struct {
+	conn      *websocket.Conn
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newAgentConn(conn *websocket.Conn) *agentConn {
+	return &agentConn{
+		conn: conn,
+		done: make(chan struct{}),
+	}
+}
+
+func (a *agentConn) stop() {
+	a.closeOnce.Do(func() {
+		close(a.done)
+	})
+}
+
+func (a *agentConn) pingLoop() {
+	ticker := time.NewTicker(agentPingInterval)
+	defer ticker.Stop()
+
+	sendPing := func() bool {
+		payload := []byte(strconv.FormatInt(time.Now().UnixNano(), 10))
+		err := a.conn.WriteControl(websocket.PingMessage, payload, time.Now().Add(agentWriteWait))
+		return err == nil
+	}
+
+	// Send an initial ping shortly after connect so RTT is measured right away.
+	if !sendPing() {
+		return
+	}
+
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-ticker.C:
+			if !sendPing() {
+				return
+			}
+		}
 	}
 }
 
 type uiClient struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn      *websocket.Conn
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (c *uiClient) writeJSON(v any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(uiWriteWait))
-	return c.conn.WriteJSON(v)
+func newUIClient(conn *websocket.Conn) *uiClient {
+	return &uiClient{
+		conn: conn,
+		send: make(chan []byte, uiSendQueueCap),
+		done: make(chan struct{}),
+	}
 }
 
-// Hub coordinates live agent telemetry, SQLite write throttling, and UI WebSocket broadcasts.
+func (c *uiClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
+}
+
+func (c *uiClient) enqueue(data []byte) bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case c.send <- data:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *uiClient) writerLoop(h *Hub) {
+	ticker := time.NewTicker(uiPingInterval)
+	defer func() {
+		ticker.Stop()
+		h.UnregisterUI(c.conn)
+		_ = c.conn.Close()
+	}()
+
+	for {
+		select {
+		case <-c.done:
+			return
+		case data := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(uiWriteWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(uiWriteWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// Hub coordinates live agent telemetry, SQLite write throttling, alert evaluation,
+// and non-blocking UI WebSocket broadcasts.
 type Hub struct {
 	st              *store.Store
 	persistInterval time.Duration
 	offlineTimeout  time.Duration
 
-	mu        sync.RWMutex
-	nodes     map[string]*nodeState
-	agents    map[string]*websocket.Conn
-	uiClients map[*websocket.Conn]*uiClient
+	mu          sync.RWMutex
+	nodes       map[string]*nodeState
+	agents      map[string]*agentConn
+	uiClients   map[*websocket.Conn]*uiClient
+	alertEngine *alerts.Engine
 }
 
 // New constructs a Hub backed by st with the given persistence throttle and offline timeout.
@@ -95,9 +218,16 @@ func New(st *store.Store, persistInterval, offlineTimeout time.Duration) *Hub {
 		persistInterval: persistInterval,
 		offlineTimeout:  offlineTimeout,
 		nodes:           make(map[string]*nodeState),
-		agents:          make(map[string]*websocket.Conn),
+		agents:          make(map[string]*agentConn),
 		uiClients:       make(map[*websocket.Conn]*uiClient),
 	}
+}
+
+// SetAlertEngine attaches an optional alert evaluator to the hub.
+func (h *Hub) SetAlertEngine(engine *alerts.Engine) {
+	h.mu.Lock()
+	h.alertEngine = engine
+	h.mu.Unlock()
 }
 
 // LoadNodes populates the hub's in-memory node map from SQLite.
@@ -125,40 +255,65 @@ func (h *Hub) LoadNodes(ctx context.Context) error {
 }
 
 // RegisterAgent registers an active WebSocket connection for nodeID.
-// It enforces the 200-agent cap and closes any prior connection for the same nodeID.
+// It enforces the 200-agent cap, closes any prior connection for the same nodeID,
+// and starts a 10s Ping loop to measure live WebSocket RTT.
 func (h *Hub) RegisterAgent(nodeID string, conn *websocket.Conn) error {
+	ac := newAgentConn(conn)
+
 	h.mu.Lock()
-	oldConn, hasExisting := h.agents[nodeID]
+	oldAgent, hasExisting := h.agents[nodeID]
 	if !hasExisting && len(h.agents) >= maxAgentConns {
 		h.mu.Unlock()
 		return ErrMaxAgents
 	}
-	h.agents[nodeID] = conn
+	h.agents[nodeID] = ac
 	h.mu.Unlock()
 
-	if hasExisting && oldConn != nil && oldConn != conn {
-		_ = oldConn.Close()
+	if hasExisting && oldAgent != nil && oldAgent.conn != conn {
+		oldAgent.stop()
+		_ = oldAgent.conn.Close()
 	}
+
+	go ac.pingLoop()
 	return nil
 }
 
-// HandleAgentMessage updates live state for nodeID, broadcasts a node_update to UI clients,
-// and persists host metadata and throttled metric samples to SQLite.
+// RecordAgentLatency updates the latest measured WebSocket RTT (in ms) for nodeID.
+func (h *Hub) RecordAgentLatency(nodeID string, rttMs int64) {
+	if rttMs < 0 {
+		rttMs = 0
+	}
+	h.mu.Lock()
+	if st, ok := h.nodes[nodeID]; ok {
+		st.latencyMs = rttMs
+	}
+	h.mu.Unlock()
+}
+
+// HandleAgentMessage updates live state for nodeID, evaluates alerts, broadcasts a node_update
+// to UI clients, and persists host metadata and throttled metric samples to SQLite using
+// the Master clock timestamp.
 func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protocol.AgentMessage, now time.Time) {
 	var (
 		view          protocol.NodeView
 		shouldPersist bool
 		hostToSave    *protocol.HostInfo
+		latencyMs     int64
 		found         bool
+		engine        *alerts.Engine
 	)
 
+	masterTS := now.Unix()
+
 	h.mu.Lock()
+	engine = h.alertEngine
 	st, ok := h.nodes[nodeID]
 	if ok {
 		found = true
 		st.online = true
-		st.lastSeenAt = now.Unix()
+		st.lastSeenAt = masterTS
 		st.lastSeenTime = now
+		latencyMs = st.latencyMs
 		if msg.Metrics != nil {
 			m := *msg.Metrics
 			st.metrics = &m
@@ -173,7 +328,7 @@ func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protoco
 			st.lastPersisted = now
 			shouldPersist = true
 		}
-		st.rec.LastSeenAt = now.Unix()
+		st.rec.LastSeenAt = masterTS
 		view = st.toView()
 	}
 	h.mu.Unlock()
@@ -182,33 +337,45 @@ func (h *Hub) HandleAgentMessage(ctx context.Context, nodeID string, msg protoco
 		return
 	}
 
+	if engine != nil {
+		active := engine.EvaluateNode(ctx, view, now)
+		h.mu.Lock()
+		if st, ok := h.nodes[nodeID]; ok {
+			st.activeAlerts = active
+		}
+		h.mu.Unlock()
+		view.ActiveAlerts = active
+	}
+
 	h.broadcast(protocol.UIMessage{
 		Type: "node_update",
 		Node: &view,
 	})
 
-	if hostToSave != nil || shouldPersist {
-		if err := h.st.UpdateNodeHostAndSeen(ctx, nodeID, hostToSave, now.Unix()); err != nil && !errors.Is(err, store.ErrNotFound) {
-			log.Printf("hub: update node host/seen (%s): %v", nodeID, err)
-		}
-	}
 	if shouldPersist && msg.Metrics != nil {
-		if err := h.st.InsertSample(ctx, nodeID, msg.TS, *msg.Metrics); err != nil {
-			log.Printf("hub: insert sample (%s): %v", nodeID, err)
+		if err := h.st.PersistSampleAndTouch(ctx, nodeID, hostToSave, masterTS, *msg.Metrics, latencyMs); err != nil && !errors.Is(err, store.ErrNotFound) {
+			log.Printf("hub: persist sample and touch (%s): %v", nodeID, err)
+		}
+	} else if hostToSave != nil || shouldPersist {
+		if err := h.st.UpdateNodeHostAndSeen(ctx, nodeID, hostToSave, masterTS); err != nil && !errors.Is(err, store.ErrNotFound) {
+			log.Printf("hub: update node host/seen (%s): %v", nodeID, err)
 		}
 	}
 }
 
 // UnregisterAgent removes conn for nodeID if it is still the active connection,
-// marks the node offline, and broadcasts the status change.
+// marks the node offline, evaluates offline alerts, and broadcasts the status change.
 func (h *Hub) UnregisterAgent(nodeID string, conn *websocket.Conn) {
 	var (
 		view      protocol.NodeView
 		broadcast bool
+		engine    *alerts.Engine
 	)
 
 	h.mu.Lock()
-	if cur, ok := h.agents[nodeID]; ok && cur == conn {
+	engine = h.alertEngine
+	if cur, ok := h.agents[nodeID]; ok && cur.conn == conn {
+		cur.stop()
 		delete(h.agents, nodeID)
 		if st, exists := h.nodes[nodeID]; exists && st.online {
 			st.online = false
@@ -219,6 +386,15 @@ func (h *Hub) UnregisterAgent(nodeID string, conn *websocket.Conn) {
 	h.mu.Unlock()
 
 	if broadcast {
+		if engine != nil {
+			active := engine.EvaluateNode(context.Background(), view, time.Now())
+			h.mu.Lock()
+			if st, exists := h.nodes[nodeID]; exists {
+				st.activeAlerts = active
+			}
+			h.mu.Unlock()
+			view.ActiveAlerts = active
+		}
 		h.broadcast(protocol.UIMessage{
 			Type: "node_update",
 			Node: &view,
@@ -229,13 +405,15 @@ func (h *Hub) UnregisterAgent(nodeID string, conn *websocket.Conn) {
 // DisconnectNode immediately closes any active agent WebSocket for nodeID and marks it offline.
 func (h *Hub) DisconnectNode(nodeID string) {
 	var (
-		conn      *websocket.Conn
+		ac        *agentConn
 		view      protocol.NodeView
 		broadcast bool
+		engine    *alerts.Engine
 	)
 
 	h.mu.Lock()
-	conn = h.agents[nodeID]
+	engine = h.alertEngine
+	ac = h.agents[nodeID]
 	delete(h.agents, nodeID)
 	if st, exists := h.nodes[nodeID]; exists && st.online {
 		st.online = false
@@ -244,10 +422,20 @@ func (h *Hub) DisconnectNode(nodeID string) {
 	}
 	h.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close()
+	if ac != nil {
+		ac.stop()
+		_ = ac.conn.Close()
 	}
 	if broadcast {
+		if engine != nil {
+			active := engine.EvaluateNode(context.Background(), view, time.Now())
+			h.mu.Lock()
+			if st, exists := h.nodes[nodeID]; exists {
+				st.activeAlerts = active
+			}
+			h.mu.Unlock()
+			view.ActiveAlerts = active
+		}
 		h.broadcast(protocol.UIMessage{
 			Type: "node_update",
 			Node: &view,
@@ -258,13 +446,14 @@ func (h *Hub) DisconnectNode(nodeID string) {
 // RemoveNode removes nodeID from the hub's in-memory state and closes any active agent connection.
 func (h *Hub) RemoveNode(nodeID string) {
 	h.mu.Lock()
-	conn := h.agents[nodeID]
+	ac := h.agents[nodeID]
 	delete(h.agents, nodeID)
 	delete(h.nodes, nodeID)
 	h.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close()
+	if ac != nil {
+		ac.stop()
+		_ = ac.conn.Close()
 	}
 }
 
@@ -284,6 +473,13 @@ func (h *Hub) UpsertNodeMeta(rec store.NodeRecord) {
 	st.rec.Name = rec.Name
 	st.rec.Region = rec.Region
 	st.rec.Tags = rec.Tags
+	st.rec.AccentColor = rec.AccentColor
+	st.rec.Provider = rec.Provider
+	st.rec.Price = rec.Price
+	st.rec.Currency = rec.Currency
+	st.rec.BillingCycle = rec.BillingCycle
+	st.rec.ExpiresAt = rec.ExpiresAt
+	st.rec.Notes = rec.Notes
 	st.rec.TokenHash = rec.TokenHash
 	if rec.LastSeenAt > st.lastSeenAt {
 		st.lastSeenAt = rec.LastSeenAt
@@ -323,9 +519,18 @@ func (h *Hub) Snapshot() []protocol.NodeView {
 }
 
 // RegisterUI registers a dashboard WebSocket client, enforcing the 50-client cap,
-// and immediately sends the initial snapshot frame.
+// starts its bounded non-blocking writer goroutine, and queues the initial snapshot frame.
 func (h *Hub) RegisterUI(conn *websocket.Conn) error {
-	client := &uiClient{conn: conn}
+	snap := h.Snapshot()
+	snapData, err := json.Marshal(protocol.UIMessage{
+		Type:  "snapshot",
+		Nodes: snap,
+	})
+	if err != nil {
+		return err
+	}
+
+	client := newUIClient(conn)
 
 	h.mu.Lock()
 	if len(h.uiClients) >= maxUIConns {
@@ -335,23 +540,77 @@ func (h *Hub) RegisterUI(conn *websocket.Conn) error {
 	h.uiClients[conn] = client
 	h.mu.Unlock()
 
-	snap := h.Snapshot()
-	if err := client.writeJSON(protocol.UIMessage{
-		Type:  "snapshot",
-		Nodes: snap,
-	}); err != nil {
+	if !client.enqueue(snapData) {
 		h.UnregisterUI(conn)
+		client.close()
 		_ = conn.Close()
-		return err
+		return errors.New("hub: failed to enqueue initial snapshot")
 	}
+
+	go client.writerLoop(h)
 	return nil
 }
 
-// UnregisterUI removes a dashboard WebSocket client.
+// UnregisterUI removes a dashboard WebSocket client and stops its writer loop.
 func (h *Hub) UnregisterUI(conn *websocket.Conn) {
 	h.mu.Lock()
-	delete(h.uiClients, conn)
+	client, ok := h.uiClients[conn]
+	if ok {
+		delete(h.uiClients, conn)
+	}
 	h.mu.Unlock()
+
+	if ok && client != nil {
+		client.close()
+	}
+}
+
+// DisconnectAllUI immediately closes all active UI WebSocket connections (e.g. on logout or password change).
+func (h *Hub) DisconnectAllUI() {
+	h.mu.Lock()
+	clients := make([]*uiClient, 0, len(h.uiClients))
+	for _, c := range h.uiClients {
+		clients = append(clients, c)
+	}
+	h.uiClients = make(map[*websocket.Conn]*uiClient)
+	h.mu.Unlock()
+
+	for _, c := range clients {
+		c.close()
+		_ = c.conn.Close()
+	}
+}
+
+// BroadcastNodeCreated notifies all UI clients that a new node was created.
+func (h *Hub) BroadcastNodeCreated(node protocol.NodeView) {
+	h.broadcast(protocol.UIMessage{
+		Type: "node_created",
+		Node: &node,
+	})
+}
+
+// BroadcastNodeUpdated notifies all UI clients that a node's metadata was updated.
+func (h *Hub) BroadcastNodeUpdated(node protocol.NodeView) {
+	h.broadcast(protocol.UIMessage{
+		Type: "node_updated",
+		Node: &node,
+	})
+}
+
+// BroadcastNodeDeleted notifies all UI clients that a node was deleted.
+func (h *Hub) BroadcastNodeDeleted(nodeID string) {
+	h.broadcast(protocol.UIMessage{
+		Type:   "node_deleted",
+		NodeID: nodeID,
+	})
+}
+
+// BroadcastAlert notifies all UI clients of a new or resolved alert event.
+func (h *Hub) BroadcastAlert(ev protocol.AlertEvent) {
+	h.broadcast(protocol.UIMessage{
+		Type:  "alert_event",
+		Alert: &ev,
+	})
 }
 
 // RunOfflineSweeper checks every 2s for nodes whose last seen time exceeds offlineTimeout,
@@ -373,10 +632,12 @@ func (h *Hub) RunOfflineSweeper(ctx context.Context) {
 func (h *Hub) sweepOffline(now time.Time) {
 	var (
 		updates    []protocol.NodeView
-		staleConns []*websocket.Conn
+		staleConns []*agentConn
+		engine     *alerts.Engine
 	)
 
 	h.mu.Lock()
+	engine = h.alertEngine
 	for id, st := range h.nodes {
 		if !st.online {
 			continue
@@ -384,19 +645,29 @@ func (h *Hub) sweepOffline(now time.Time) {
 		if now.Sub(st.lastSeenTime) > h.offlineTimeout {
 			st.online = false
 			updates = append(updates, st.toView())
-			if conn, ok := h.agents[id]; ok {
-				staleConns = append(staleConns, conn)
+			if ac, ok := h.agents[id]; ok {
+				staleConns = append(staleConns, ac)
 				delete(h.agents, id)
 			}
 		}
 	}
 	h.mu.Unlock()
 
-	for _, conn := range staleConns {
-		_ = conn.Close()
+	for _, ac := range staleConns {
+		ac.stop()
+		_ = ac.conn.Close()
 	}
 	for i := range updates {
 		u := updates[i]
+		if engine != nil {
+			active := engine.EvaluateNode(context.Background(), u, now)
+			h.mu.Lock()
+			if st, exists := h.nodes[u.ID]; exists {
+				st.activeAlerts = active
+			}
+			h.mu.Unlock()
+			u.ActiveAlerts = active
+		}
 		h.broadcast(protocol.UIMessage{
 			Type: "node_update",
 			Node: &u,
@@ -405,6 +676,12 @@ func (h *Hub) sweepOffline(now time.Time) {
 }
 
 func (h *Hub) broadcast(msg protocol.UIMessage) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		log.Printf("hub: marshal ui message: %v", err)
+		return
+	}
+
 	h.mu.RLock()
 	clients := make([]*uiClient, 0, len(h.uiClients))
 	for _, c := range h.uiClients {
@@ -413,7 +690,7 @@ func (h *Hub) broadcast(msg protocol.UIMessage) {
 	h.mu.RUnlock()
 
 	for _, c := range clients {
-		if err := c.writeJSON(msg); err != nil {
+		if !c.enqueue(data) {
 			h.UnregisterUI(c.conn)
 			_ = c.conn.Close()
 		}

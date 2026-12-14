@@ -13,28 +13,49 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/martin/vps-monitor/internal/alerts"
 	"github.com/martin/vps-monitor/internal/api"
 	"github.com/martin/vps-monitor/internal/auth"
 	"github.com/martin/vps-monitor/internal/hub"
+	"github.com/martin/vps-monitor/internal/protocol"
 	"github.com/martin/vps-monitor/internal/store"
 )
 
 const (
-	persistInterval = 10 * time.Second
-	offlineTimeout  = 15 * time.Second
-	retentionWindow = 7 * 24 * time.Hour
-	pruneInterval   = 1 * time.Hour
+	persistInterval      = 10 * time.Second
+	offlineTimeout       = 10 * time.Second
+	retentionWindow      = 7 * 24 * time.Hour
+	alertRetentionWindow = 30 * 24 * time.Hour
+	pruneInterval        = 1 * time.Hour
 )
+
+var version = "dev"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	dbPath := flag.String("db", "./data/vps-monitor.db", "SQLite database path")
-	trustProxy := flag.Bool("trust-proxy", false, "Trust CF-Connecting-IP / X-Forwarded-For headers")
+	proxyMode := flag.String("proxy-mode", auth.ProxyModeNone, "Client IP extraction mode: none, cloudflare, xff")
+	trustProxy := flag.Bool("trust-proxy", false, "Deprecated alias for --proxy-mode=cloudflare")
 	insecureDev := flag.Bool("insecure-dev", false, "Disable Secure flag on session cookies for local HTTP development")
 	flag.Parse()
 
+	mode := strings.ToLower(strings.TrimSpace(*proxyMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(os.Getenv("PROXY_MODE")))
+	}
+	if mode == "" {
+		mode = auth.ProxyModeNone
+	}
 	if !*trustProxy && strings.EqualFold(strings.TrimSpace(os.Getenv("TRUST_PROXY")), "true") {
 		*trustProxy = true
+	}
+	if *trustProxy && mode == auth.ProxyModeNone {
+		mode = auth.ProxyModeCloudflare
+	}
+	switch mode {
+	case auth.ProxyModeNone, auth.ProxyModeCloudflare, auth.ProxyModeXFF:
+	default:
+		log.Fatalf("invalid --proxy-mode %q: must be none, cloudflare, or xff", mode)
 	}
 
 	st, err := store.Open(*dbPath)
@@ -50,7 +71,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	generatedPass, sessionSecret, err := auth.EnsureBootstrapAuth(ctx, st, os.Getenv("ADMIN_PASSWORD"))
+	generatedPass, sessionSecret, sessionEpoch, err := auth.EnsureBootstrapAuth(ctx, st, os.Getenv("ADMIN_PASSWORD"))
 	if err != nil {
 		log.Fatalf("bootstrap auth: %v", err)
 	}
@@ -59,17 +80,29 @@ func main() {
 	}
 
 	h := hub.New(st, persistInterval, offlineTimeout)
+	alertEngine := alerts.NewEngine(st, func(ev protocol.AlertEvent) {
+		h.BroadcastAlert(ev)
+	})
+	h.SetAlertEngine(alertEngine)
+
 	if err := h.LoadNodes(ctx); err != nil {
 		log.Fatalf("load nodes: %v", err)
 	}
+
+	pruneOnce(ctx, st, time.Now())
 	go h.RunOfflineSweeper(ctx)
 	go runRetentionPruner(ctx, st)
 
 	limiter := auth.NewLoginLimiter(5, 15*time.Minute)
+	agentLimiter := auth.NewTokenFailureLimiter(10, 5*time.Minute)
 	handler := api.NewRouter(api.Config{
-		SessionSecret: sessionSecret,
-		TrustProxy:    *trustProxy,
-		InsecureDev:   *insecureDev,
+		SessionSecret:    sessionSecret,
+		SessionEpoch:     sessionEpoch,
+		ProxyMode:        mode,
+		TrustProxy:       *trustProxy,
+		InsecureDev:      *insecureDev,
+		AgentAuthLimiter: agentLimiter,
+		AlertEngine:      alertEngine,
 	}, st, h, limiter, embeddedStaticFS())
 
 	srv := &http.Server{
@@ -81,7 +114,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("vps-master listening on %s (trust_proxy=%v, insecure_dev=%v)", *listenAddr, *trustProxy, *insecureDev)
+		log.Printf("vps-master %s listening on %s (proxy_mode=%s, insecure_dev=%v)", version, *listenAddr, mode, *insecureDev)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -103,6 +136,22 @@ func main() {
 	}
 }
 
+func pruneOnce(ctx context.Context, st *store.Store, now time.Time) {
+	metricCutoff := now.Add(-retentionWindow).Unix()
+	if deleted, err := st.PruneMetricsOlderThan(ctx, metricCutoff); err != nil {
+		log.Printf("retention prune metrics error: %v", err)
+	} else if deleted > 0 {
+		log.Printf("retention pruned %d old metric samples", deleted)
+	}
+
+	alertCutoff := now.Add(-alertRetentionWindow).Unix()
+	if deleted, err := st.PruneAlertEventsOlderThan(ctx, alertCutoff); err != nil {
+		log.Printf("retention prune alerts error: %v", err)
+	} else if deleted > 0 {
+		log.Printf("retention pruned %d old alert events", deleted)
+	}
+}
+
 func runRetentionPruner(ctx context.Context, st *store.Store) {
 	ticker := time.NewTicker(pruneInterval)
 	defer ticker.Stop()
@@ -112,12 +161,7 @@ func runRetentionPruner(ctx context.Context, st *store.Store) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			cutoff := now.Add(-retentionWindow).Unix()
-			if deleted, err := st.PruneMetricsOlderThan(ctx, cutoff); err != nil {
-				log.Printf("retention prune error: %v", err)
-			} else if deleted > 0 {
-				log.Printf("retention pruned %d old metric samples", deleted)
-			}
+			pruneOnce(ctx, st, now)
 		}
 	}
 }

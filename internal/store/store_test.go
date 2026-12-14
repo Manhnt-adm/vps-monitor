@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -303,5 +304,284 @@ func TestStore_MetricsDownsamplingAndRetention(t *testing.T) {
 	}
 	if remaining != 4 {
 		t.Fatalf("remaining samples = %d, want 4", remaining)
+	}
+}
+
+func TestStore_MigrateFromV1Schema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v1.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+
+	const v1Schema = `
+CREATE TABLE settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE TABLE nodes (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	region TEXT NOT NULL DEFAULT '',
+	tags TEXT NOT NULL DEFAULT '',
+	token_hash TEXT NOT NULL UNIQUE,
+	os TEXT NOT NULL DEFAULT '',
+	arch TEXT NOT NULL DEFAULT '',
+	hostname TEXT NOT NULL DEFAULT '',
+	cpu_cores INTEGER NOT NULL DEFAULT 0,
+	mem_total_bytes INTEGER NOT NULL DEFAULT 0,
+	swap_total_bytes INTEGER NOT NULL DEFAULT 0,
+	disk_total_bytes INTEGER NOT NULL DEFAULT 0,
+	agent_version TEXT NOT NULL DEFAULT '',
+	last_seen_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE metric_samples (
+	node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+	ts INTEGER NOT NULL,
+	cpu_percent REAL NOT NULL,
+	mem_used_bytes INTEGER NOT NULL,
+	swap_used_bytes INTEGER NOT NULL,
+	disk_used_bytes INTEGER NOT NULL,
+	load_1 REAL NOT NULL,
+	net_rx_bps INTEGER NOT NULL,
+	net_tx_bps INTEGER NOT NULL,
+	PRIMARY KEY (node_id, ts)
+);
+CREATE INDEX idx_metric_samples_ts ON metric_samples(ts);
+`
+	if _, err := rawDB.Exec(v1Schema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO nodes (id, name, region, tags, token_hash, hostname, cpu_cores, last_seen_at, created_at)
+		 VALUES ('v1-node', 'Legacy-VPS', 'sg', 'prod', 'v1-hash', 'legacy-host', 1, 1765704000, 1765700000)`,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert v1 node: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO metric_samples (node_id, ts, cpu_percent, mem_used_bytes, swap_used_bytes, disk_used_bytes, load_1, net_rx_bps, net_tx_bps)
+		 VALUES ('v1-node', 1765704000, 22.5, 512000, 1024, 1024000, 0.3, 100, 200)`,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert v1 metric_sample: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// Reopen with v2 Store.Open -> must migrate safely without data loss.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Store.Open on v1 DB failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+
+	// Verify old node is intact and new columns have defaults.
+	node, err := st.GetNode(ctx, "v1-node")
+	if err != nil {
+		t.Fatalf("GetNode(v1-node): %v", err)
+	}
+	if node.Name != "Legacy-VPS" || node.Host.Hostname != "legacy-host" || node.TokenHash != "v1-hash" {
+		t.Fatalf("v1 node data corrupted: %+v", node)
+	}
+
+	// Verify old metric sample is intact and latency_ms defaults to 0.
+	pts, err := st.QueryMetrics(ctx, "v1-node", "1h", 1765704030)
+	if err != nil {
+		t.Fatalf("QueryMetrics on migrated DB: %v", err)
+	}
+	if len(pts) != 1 || pts[0].CPUPercent != 22.5 || pts[0].LatencyMs != 0 {
+		t.Fatalf("migrated metric sample unexpected: %+v", pts)
+	}
+
+	// Verify new columns exist in PRAGMA table_info.
+	hasCol := func(table, col string) bool {
+		rows, err := st.db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				t.Fatalf("scan table_info: %v", err)
+			}
+			if name == col {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, col := range []string{"accent_color", "provider", "price", "currency", "billing_cycle", "expires_at", "notes"} {
+		if !hasCol("nodes", col) {
+			t.Fatalf("nodes table missing migrated column %q", col)
+		}
+	}
+	if !hasCol("metric_samples", "latency_ms") {
+		t.Fatalf("metric_samples table missing migrated column latency_ms")
+	}
+
+	// Verify alert_events table exists and is usable.
+	if _, err := st.InsertAlertEvent(ctx, protocol.AlertEvent{
+		NodeID:    "v1-node",
+		NodeName:  "Legacy-VPS",
+		Kind:      "cpu",
+		Severity:  "warning",
+		Message:   "CPU high",
+		CreatedAt: 1765704010,
+	}); err != nil {
+		t.Fatalf("InsertAlertEvent on migrated DB: %v", err)
+	}
+
+	// Reopen a second time to verify idempotency.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close st: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("second Open on migrated DB failed: %v", err)
+	}
+	_ = st2.Close()
+}
+
+func TestStore_PersistSampleAndTouchAndAlerts(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const now = int64(1765713600)
+
+	meta := NodeMeta{
+		Name:         "Hetzner-DE",
+		Region:       "eu-central",
+		Tags:         "prod,docker",
+		AccentColor:  "blue",
+		Provider:     "Hetzner",
+		Price:        5.35,
+		Currency:     "EUR",
+		BillingCycle: "monthly",
+		ExpiresAt:    now + 30*86400,
+		Notes:        "Main gateway",
+	}
+	created, err := st.CreateNodeWithMeta(ctx, "node-tx", meta, "hash-tx", now-100)
+	if err != nil {
+		t.Fatalf("CreateNodeWithMeta: %v", err)
+	}
+	if created.AccentColor != "blue" || created.Provider != "Hetzner" || created.Price != 5.35 || created.Currency != "EUR" || created.BillingCycle != "monthly" || created.Notes != "Main gateway" {
+		t.Fatalf("unexpected CreateNodeWithMeta result: %+v", created)
+	}
+
+	meta.AccentColor = "purple"
+	meta.Notes = "Updated note"
+	updated, err := st.UpdateNodeWithMeta(ctx, "node-tx", meta)
+	if err != nil {
+		t.Fatalf("UpdateNodeWithMeta: %v", err)
+	}
+	if updated.AccentColor != "purple" || updated.Notes != "Updated note" {
+		t.Fatalf("unexpected UpdateNodeWithMeta result: %+v", updated)
+	}
+
+	host := &protocol.HostInfo{
+		OS:             "linux",
+		Arch:           "amd64",
+		Hostname:       "de-01",
+		CPUCores:       2,
+		MemTotalBytes:  2048,
+		SwapTotalBytes: 1024,
+		DiskTotalBytes: 40960,
+		AgentVersion:   "2.0.0",
+	}
+	m1 := protocol.Metrics{
+		CPUPercent:    15.0,
+		MemUsedBytes:  512,
+		SwapUsedBytes: 0,
+		DiskUsedBytes: 10240,
+		Load1:         0.25,
+		NetRxBps:      1000,
+		NetTxBps:      2000,
+	}
+	if err := st.PersistSampleAndTouch(ctx, "node-tx", host, now-20, m1, 35); err != nil {
+		t.Fatalf("PersistSampleAndTouch(with host): %v", err)
+	}
+
+	m2 := m1
+	m2.CPUPercent = 25.0
+	if err := st.PersistSampleAndTouch(ctx, "node-tx", nil, now-10, m2, 45); err != nil {
+		t.Fatalf("PersistSampleAndTouch(nil host): %v", err)
+	}
+
+	// Missing node returns ErrNotFound and does not leave orphaned sample.
+	if err := st.PersistSampleAndTouch(ctx, "missing-node", nil, now-10, m2, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PersistSampleAndTouch(missing) = %v, want ErrNotFound", err)
+	}
+
+	got, err := st.GetNode(ctx, "node-tx")
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	if got.Host.Hostname != "de-01" || got.Host.AgentVersion != "2.0.0" || got.LastSeenAt != now-10 {
+		t.Fatalf("unexpected node host/seen after PersistSampleAndTouch: %+v", got)
+	}
+
+	pts, err := st.QueryMetrics(ctx, "node-tx", "1h", now)
+	if err != nil {
+		t.Fatalf("QueryMetrics: %v", err)
+	}
+	if len(pts) != 1 || pts[0].LatencyMs != 40 {
+		t.Fatalf("expected 1 bucket with avg latency_ms=40, got %+v", pts)
+	}
+
+	// Alert events CRUD & pruning.
+	id1, err := st.InsertAlertEvent(ctx, protocol.AlertEvent{
+		NodeID:    "node-tx",
+		NodeName:  "Hetzner-DE",
+		Kind:      "cpu",
+		Severity:  "critical",
+		Message:   "CPU >= 90%",
+		Resolved:  false,
+		CreatedAt: now - 1000,
+	})
+	if err != nil || id1 <= 0 {
+		t.Fatalf("InsertAlertEvent 1: id=%d err=%v", id1, err)
+	}
+	id2, err := st.InsertAlertEvent(ctx, protocol.AlertEvent{
+		NodeID:    "node-tx",
+		NodeName:  "Hetzner-DE",
+		Kind:      "cpu",
+		Severity:  "info",
+		Message:   "CPU recovered",
+		Resolved:  true,
+		CreatedAt: now - 10,
+	})
+	if err != nil || id2 <= id1 {
+		t.Fatalf("InsertAlertEvent 2: id=%d err=%v", id2, err)
+	}
+
+	events, err := st.ListAlertEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListAlertEvents: %v", err)
+	}
+	if len(events) != 2 || events[0].ID != id2 || !events[0].Resolved || events[1].ID != id1 || events[1].Resolved {
+		t.Fatalf("unexpected ListAlertEvents: %+v", events)
+	}
+
+	prunedAlerts, err := st.PruneAlertEventsOlderThan(ctx, now-500)
+	if err != nil {
+		t.Fatalf("PruneAlertEventsOlderThan: %v", err)
+	}
+	if prunedAlerts != 1 {
+		t.Fatalf("PruneAlertEventsOlderThan = %d, want 1", prunedAlerts)
+	}
+
+	if err := st.CheckpointWAL(ctx); err != nil {
+		t.Fatalf("CheckpointWAL: %v", err)
 	}
 }

@@ -20,10 +20,15 @@ const (
 	defaultInterval     = 2 * time.Second
 	hostRefreshInterval = 60 * time.Second
 	maxBackoff          = 30 * time.Second
+	authBackoff         = 5 * time.Minute
 	dialTimeout         = 10 * time.Second
 	writeTimeout        = 5 * time.Second
+	wsReadDeadline      = 35 * time.Second
 	wsReadLimit         = 16 * 1024
 )
+
+// ErrUnauthorized indicates the master rejected the agent bearer token with HTTP 401.
+var ErrUnauthorized = errors.New("unauthorized: master rejected agent token (HTTP 401)")
 
 // Config holds runtime settings for the telemetry agent.
 type Config struct {
@@ -91,6 +96,13 @@ func jitteredBackoff(attempt int) time.Duration {
 	return time.Duration(float64(base) * factor)
 }
 
+func backoffForError(err error, attempt int) time.Duration {
+	if errors.Is(err, ErrUnauthorized) {
+		return authBackoff
+	}
+	return jitteredBackoff(attempt)
+}
+
 // Run streams host and telemetry metrics to the master server until ctx is canceled.
 func Run(ctx context.Context, cfg Config, col collector.Collector) error {
 	if col == nil {
@@ -122,10 +134,14 @@ func Run(ctx context.Context, cfg Config, col collector.Collector) error {
 		if time.Since(sessionStart) >= maxBackoff {
 			attempt = 0
 		}
-		wait := jitteredBackoff(attempt)
-		attempt++
-
-		log.Printf("connection closed (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
+		wait := backoffForError(err, attempt)
+		if errors.Is(err, ErrUnauthorized) {
+			attempt = 0
+			log.Printf("authentication rejected (%v); retrying in %s", err, wait.Round(time.Millisecond))
+		} else {
+			attempt++
+			log.Printf("connection closed (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -143,13 +159,35 @@ func streamSession(ctx context.Context, wsURL string, cfg Config, col collector.
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+cfg.Token)
 
-	conn, _, err := dialer.DialContext(ctx, wsURL, headers)
+	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("%w: %v", ErrUnauthorized, err)
+		}
 		return fmt.Errorf("dial %s: %w", wsURL, err)
 	}
 	defer conn.Close()
 
 	conn.SetReadLimit(wsReadLimit)
+	if err := conn.SetReadDeadline(time.Now().Add(wsReadDeadline)); err != nil {
+		return fmt.Errorf("set read deadline: %w", err)
+	}
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+	})
+	conn.SetPingHandler(func(appData string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(wsReadDeadline)); err != nil {
+			return err
+		}
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(writeTimeout))
+		if err == websocket.ErrCloseSent {
+			return nil
+		}
+		return err
+	})
 
 	readErrCh := make(chan error, 1)
 	go func() {

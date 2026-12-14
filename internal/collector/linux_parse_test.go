@@ -1,8 +1,11 @@
 package collector
 
 import (
+	"fmt"
 	"math"
+	"os"
 	"testing"
+	"time"
 )
 
 func TestParseProcStat(t *testing.T) {
@@ -161,5 +164,158 @@ func TestParseProcUptime(t *testing.T) {
 
 	if _, err := ParseProcUptime(""); err == nil {
 		t.Fatal("ParseProcUptime() expected error for empty input")
+	}
+}
+
+func TestParseProcNetDev_FiltersVirtualNICs(t *testing.T) {
+	fixture := `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999   1234    0    0    0     0          0         0  9999999   1234    0    0    0     0       0          0
+docker0: 8888888  1000    0    0    0     0          0         0  8888888   1000    0    0    0     0       0          0
+veth123: 7777777  1000    0    0    0     0          0         0  7777777   1000    0    0    0     0       0          0
+br-abc: 6666666   1000    0    0    0     0          0         0  6666666   1000    0    0    0     0       0          0
+virbr0: 5555555   1000    0    0    0     0          0         0  5555555   1000    0    0    0     0       0          0
+tailscale0: 4444444 1000  0    0    0     0          0         0  4444444   1000    0    0    0     0       0          0
+   wg0: 3333333   1000    0    0    0     0          0         0  3333333   1000    0    0    0     0       0          0
+  tun0: 2222222   1000    0    0    0     0          0         0  2222222   1000    0    0    0     0       0          0
+  cni0: 1111111   1000    0    0    0     0          0         0  1111111   1000    0    0    0     0       0          0
+flannel.1: 111111 1000    0    0    0     0          0         0   111111   1000    0    0    0     0       0          0
+  eth0: 1000000    500    0    0    0     0          0         0  2000000    600    0    0    0     0       0          0
+  ens3:  500000    250    0    0    0     0          0         0   250000    100    0    0    0     0       0          0
+`
+	rx, tx, err := ParseProcNetDev(fixture)
+	if err != nil {
+		t.Fatalf("ParseProcNetDev() error: %v", err)
+	}
+	if rx != 1500000 || tx != 2250000 {
+		t.Fatalf("ParseProcNetDev() = (rx=%d, tx=%d), want (1500000, 2250000)", rx, tx)
+	}
+}
+
+func TestCollector_TermuxEACCESFallback(t *testing.T) {
+	col := &procCollector{
+		diskPath: "/data/data/com.termux/files/usr",
+		readFile: func(path string) ([]byte, error) {
+			switch path {
+			case "/proc/stat", "/proc/net/dev":
+				return nil, fmt.Errorf("open %s: %w", path, os.ErrPermission)
+			case "/proc/meminfo":
+				return []byte("MemTotal: 4096000 kB\nMemAvailable: 2048000 kB\nSwapTotal: 1024000 kB\nSwapFree: 512000 kB\n"), nil
+			case "/proc/loadavg":
+				return []byte("0.85 0.70 0.55 1/120 4242\n"), nil
+			case "/proc/uptime":
+				return []byte("7200.50 14400.00\n"), nil
+			default:
+				return nil, fmt.Errorf("unexpected path %s", path)
+			}
+		},
+		diskUsage: func(path string) (diskStat, error) {
+			if path != "/data/data/com.termux/files/usr" {
+				return diskStat{}, fmt.Errorf("unexpected disk path: %s", path)
+			}
+			return diskStat{
+				TotalBytes: 64 * 1024 * 1024 * 1024,
+				UsedBytes:  16 * 1024 * 1024 * 1024,
+			}, nil
+		},
+		hostname: func() (string, error) { return "termux-s20fe", nil },
+		now:      time.Now,
+	}
+
+	col.prime(0)
+
+	m, err := col.Sample()
+	if err != nil {
+		t.Fatalf("Sample() failed on EACCES for /proc/stat and /proc/net/dev: %v", err)
+	}
+	if m.CPUPercent != 0 {
+		t.Errorf("CPUPercent = %v, want 0 on EACCES", m.CPUPercent)
+	}
+	if m.NetRxBps != 0 || m.NetTxBps != 0 || m.NetRxTotal != 0 || m.NetTxTotal != 0 {
+		t.Errorf("net metrics = (%d, %d, %d, %d), want all 0 on EACCES", m.NetRxBps, m.NetTxBps, m.NetRxTotal, m.NetTxTotal)
+	}
+	if m.MemUsedBytes != 2048000*1024 {
+		t.Errorf("MemUsedBytes = %d, want %d", m.MemUsedBytes, 2048000*1024)
+	}
+	if m.SwapUsedBytes != 512000*1024 {
+		t.Errorf("SwapUsedBytes = %d, want %d", m.SwapUsedBytes, 512000*1024)
+	}
+	if m.DiskUsedBytes != 16*1024*1024*1024 {
+		t.Errorf("DiskUsedBytes = %d, want %d", m.DiskUsedBytes, 16*1024*1024*1024)
+	}
+	if m.Load1 != 0.85 || m.Load5 != 0.70 || m.Load15 != 0.55 {
+		t.Errorf("loads = (%v, %v, %v), want (0.85, 0.70, 0.55)", m.Load1, m.Load5, m.Load15)
+	}
+	if m.UptimeSec != 7200 {
+		t.Errorf("UptimeSec = %d, want 7200", m.UptimeSec)
+	}
+}
+
+func TestCollector_PrimePreventsZeroFirstSample(t *testing.T) {
+	tick := 0
+	t0 := time.Unix(1700000000, 0)
+	col := &procCollector{
+		diskPath: "/",
+		readFile: func(path string) ([]byte, error) {
+			switch path {
+			case "/proc/stat":
+				if tick == 0 {
+					return []byte("cpu  100 0 100 800 0 0 0 0\n"), nil
+				}
+				return []byte("cpu  200 0 200 1000 0 0 0 0\n"), nil
+			case "/proc/net/dev":
+				if tick == 0 {
+					return []byte("eth0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0\n"), nil
+				}
+				return []byte("eth0: 3000 0 0 0 0 0 0 0 6000 0 0 0 0 0 0 0\n"), nil
+			case "/proc/meminfo":
+				return []byte("MemTotal: 1024 kB\nMemAvailable: 512 kB\n"), nil
+			case "/proc/loadavg":
+				return []byte("0.10 0.20 0.30 1/10 100\n"), nil
+			case "/proc/uptime":
+				return []byte("100.0 200.0\n"), nil
+			default:
+				return nil, fmt.Errorf("unexpected path %s", path)
+			}
+		},
+		diskUsage: func(string) (diskStat, error) {
+			return diskStat{TotalBytes: 1000, UsedBytes: 500}, nil
+		},
+		hostname: func() (string, error) { return "test-host", nil },
+		now: func() time.Time {
+			if tick == 0 {
+				return t0
+			}
+			return t0.Add(2 * time.Second)
+		},
+	}
+
+	col.prime(0)
+	tick = 1
+	m, err := col.Sample()
+	if err != nil {
+		t.Fatalf("Sample() error: %v", err)
+	}
+	if math.Abs(m.CPUPercent-50.0) > 1e-6 {
+		t.Errorf("CPUPercent on first Sample() after prime = %v, want 50.0", m.CPUPercent)
+	}
+	if m.NetRxBps != 1000 || m.NetTxBps != 2000 {
+		t.Errorf("Net rates on first Sample() after prime = (%d, %d), want (1000, 2000)", m.NetRxBps, m.NetTxBps)
+	}
+}
+
+func TestDetectDiskPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PREFIX", tmpDir)
+
+	if got := DetectDiskPath("/custom/mount"); got != "/custom/mount" {
+		t.Errorf("DetectDiskPath(override) = %q, want /custom/mount", got)
+	}
+	if got := DetectDiskPath(""); got != tmpDir {
+		t.Errorf("DetectDiskPath(PREFIX) = %q, want %q", got, tmpDir)
+	}
+	t.Setenv("PREFIX", "/nonexistent/termux/prefix/path")
+	if got := DetectDiskPath(""); got != "/" {
+		t.Errorf("DetectDiskPath(fallback) = %q, want /", got)
 	}
 }

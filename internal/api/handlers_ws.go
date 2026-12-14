@@ -3,7 +3,9 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +16,8 @@ import (
 
 const (
 	wsReadLimit    = 16 * 1024
-	agentReadGrace = 15 * time.Second
+	agentReadGrace = 25 * time.Second
+	uiReadGrace    = 60 * time.Second
 )
 
 var agentUpgrader = websocket.Upgrader{
@@ -42,8 +45,26 @@ func extractBearerToken(r *http.Request) string {
 }
 
 func (s *server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	ip := auth.ExtractClientIP(r, s.proxyMode())
+
+	if s.agentLimiter != nil {
+		if allowed, retryAfter := s.agentLimiter.Allow(ip, now); !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "too many invalid agent auth attempts")
+			return
+		}
+	}
+
 	rawToken := extractBearerToken(r)
 	if rawToken == "" {
+		if s.agentLimiter != nil {
+			s.agentLimiter.RecordFailure(ip, now)
+		}
 		writeError(w, http.StatusUnauthorized, "missing bearer token")
 		return
 	}
@@ -51,8 +72,15 @@ func (s *server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	tokenHash := auth.HashToken(rawToken)
 	rec, err := s.st.GetNodeByTokenHash(r.Context(), tokenHash)
 	if err != nil || subtle.ConstantTimeCompare([]byte(rec.TokenHash), []byte(tokenHash)) != 1 {
+		if s.agentLimiter != nil {
+			s.agentLimiter.RecordFailure(ip, now)
+		}
 		writeError(w, http.StatusUnauthorized, "invalid bearer token")
 		return
+	}
+
+	if s.agentLimiter != nil {
+		s.agentLimiter.Reset(ip)
 	}
 
 	conn, err := agentUpgrader.Upgrade(w, r, nil)
@@ -72,7 +100,16 @@ func (s *server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 
 	conn.SetReadLimit(wsReadLimit)
 	_ = conn.SetReadDeadline(time.Now().Add(agentReadGrace))
-	conn.SetPongHandler(func(string) error {
+	conn.SetPongHandler(func(appData string) error {
+		if appData != "" {
+			if sentNano, parseErr := strconv.ParseInt(appData, 10, 64); parseErr == nil && sentNano > 0 {
+				rttMs := time.Since(time.Unix(0, sentNano)).Milliseconds()
+				if rttMs < 0 {
+					rttMs = 0
+				}
+				s.hub.RecordAgentLatency(rec.ID, rttMs)
+			}
+		}
 		return conn.SetReadDeadline(time.Now().Add(agentReadGrace))
 	})
 
@@ -96,15 +133,15 @@ func (s *server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleUIWS(w http.ResponseWriter, r *http.Request) {
-	// Review Focus #3: strict Origin validation before upgrading to prevent CSWSH.
+	// Strict Origin + scheme validation before upgrading to prevent CSWSH.
 	origin := r.Header.Get("Origin")
-	if origin == "" || !originMatchesHost(origin, r.Host) {
+	if origin == "" || !originMatchesRequest(origin, r.Host, s.cfg.InsecureDev) {
 		writeError(w, http.StatusForbidden, "origin not allowed")
 		return
 	}
 
 	c, err := r.Cookie(auth.SessionCookieName)
-	if err != nil || !auth.VerifySession(s.cfg.SessionSecret, c.Value, time.Now()) {
+	if err != nil || !auth.VerifySession(s.cfg.SessionSecret, s.sessionEpoch.Load(), c.Value, time.Now()) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -125,6 +162,11 @@ func (s *server) handleUIWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	conn.SetReadLimit(wsReadLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(uiReadGrace))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(uiReadGrace))
+	})
+
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return

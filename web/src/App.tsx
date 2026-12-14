@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   api,
   connectUIWebSocket,
@@ -7,11 +7,29 @@ import {
 } from './api/client';
 import { AddNodeModal } from './components/AddNodeModal';
 import { LoginView } from './components/LoginView';
+import { NodeCardGrid } from './components/NodeCardGrid';
 import { NodeDetailDrawer } from './components/NodeDetailDrawer';
 import { NodeTable } from './components/NodeTable';
-import { TopSummaryBar } from './components/TopSummaryBar';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  TopSummaryBar,
+  type ThemeMode,
+  type ViewMode,
+} from './components/TopSummaryBar';
 
 type AuthState = 'checking' | 'unauthenticated' | 'authenticated';
+
+const THEME_STORAGE_KEY = 'vpsmon_theme';
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
 
 function sortNodes(list: NodeView[]): NodeView[] {
   return [...list].sort((a, b) => {
@@ -20,12 +38,35 @@ function sortNodes(list: NodeView[]): NodeView[] {
   });
 }
 
+function upsertNode(prev: NodeView[], incoming: NodeView): NodeView[] {
+  const idx = prev.findIndex((n) => n.id === incoming.id);
+  if (idx === -1) return sortNodes([...prev, incoming]);
+  const next = [...prev];
+  next[idx] = incoming;
+  return sortNodes(next);
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthState>('checking');
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [wsStatus, setWsStatus] = useState<WSStatus>('disconnected');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [viewMode, setViewMode] = useState<ViewMode>('card');
+  const [search, setSearch] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   useEffect(() => {
     let cancelled = false;
@@ -46,6 +87,7 @@ export default function App() {
     if (auth !== 'authenticated') {
       setNodes([]);
       setSelectedId(null);
+      setSettingsOpen(false);
       setWsStatus('disconnected');
       return;
     }
@@ -62,13 +104,17 @@ export default function App() {
         setNodes(sortNodes(snapshot));
       },
       onNodeUpdate: (updated) => {
-        setNodes((prev) => {
-          const idx = prev.findIndex((n) => n.id === updated.id);
-          if (idx === -1) return sortNodes([...prev, updated]);
-          const next = [...prev];
-          next[idx] = updated;
-          return sortNodes(next);
-        });
+        setNodes((prev) => upsertNode(prev, updated));
+      },
+      onNodeCreated: (created) => {
+        setNodes((prev) => upsertNode(prev, created));
+      },
+      onNodeUpdated: (updated) => {
+        setNodes((prev) => upsertNode(prev, updated));
+      },
+      onNodeDeleted: (deletedId) => {
+        setNodes((prev) => prev.filter((n) => n.id !== deletedId));
+        setSelectedId((curr) => (curr === deletedId ? null : curr));
       },
       onStatusChange: (status) => {
         setWsStatus(status);
@@ -94,10 +140,37 @@ export default function App() {
     }
   };
 
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const fresh = await api.listNodes();
+      setNodes(sortNodes(fresh));
+    } catch {
+      // ignore transient errors
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const filteredNodes = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return nodes;
+    return nodes.filter((n) => {
+      return (
+        n.name.toLowerCase().includes(q) ||
+        n.region.toLowerCase().includes(q) ||
+        n.tags.toLowerCase().includes(q) ||
+        (n.provider && n.provider.toLowerCase().includes(q)) ||
+        (n.host?.hostname && n.host.hostname.toLowerCase().includes(q))
+      );
+    });
+  }, [nodes, search]);
+
   if (auth === 'checking') {
     return (
-      <div className="min-h-screen bg-[#08090a] flex items-center justify-center text-xs font-mono text-[#6b7280]">
-        Loading...
+      <div className="min-h-screen bg-[var(--bg-canvas)] flex items-center justify-center text-xs font-mono text-[var(--text-muted)]">
+        Đang tải...
       </div>
     );
   }
@@ -109,30 +182,50 @@ export default function App() {
   const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
 
   return (
-    <div className="min-h-screen bg-[#08090a] text-[#e5e7eb] flex flex-col">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
       <TopSummaryBar
         nodes={nodes}
         wsStatus={wsStatus}
+        search={search}
+        onSearchChange={setSearch}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        theme={theme}
+        onToggleTheme={() =>
+          setTheme((curr) => (curr === 'light' ? 'dark' : 'light'))
+        }
+        onRefresh={handleRefresh}
+        refreshing={refreshing}
+        onOpenSettings={() => setSettingsOpen(true)}
         onAddNode={() => setAddOpen(true)}
         onLogout={handleLogout}
       />
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
-        <NodeTable
-          nodes={nodes}
-          selectedId={selectedId}
-          onSelect={(n) => setSelectedId(n.id)}
-          onAddNode={() => setAddOpen(true)}
-        />
+        {viewMode === 'card' ? (
+          <NodeCardGrid
+            nodes={filteredNodes}
+            totalNodesCount={nodes.length}
+            selectedId={selectedId}
+            onSelect={(n) => setSelectedId(n.id)}
+            onAddNode={() => setAddOpen(true)}
+          />
+        ) : (
+          <NodeTable
+            nodes={filteredNodes}
+            totalNodesCount={nodes.length}
+            selectedId={selectedId}
+            onSelect={(n) => setSelectedId(n.id)}
+            onAddNode={() => setAddOpen(true)}
+          />
+        )}
       </main>
 
       <NodeDetailDrawer
         node={selectedNode}
         onClose={() => setSelectedId(null)}
         onUpdated={(updated) => {
-          setNodes((prev) =>
-            sortNodes(prev.map((n) => (n.id === updated.id ? updated : n)))
-          );
+          setNodes((prev) => upsertNode(prev, updated));
         }}
         onDeleted={(id) => {
           setNodes((prev) => prev.filter((n) => n.id !== id));
@@ -144,10 +237,17 @@ export default function App() {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         onCreated={(created) => {
-          setNodes((prev) => {
-            if (prev.some((n) => n.id === created.id)) return prev;
-            return sortNodes([...prev, created]);
-          });
+          setNodes((prev) => upsertNode(prev, created));
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        nodes={nodes}
+        onClose={() => setSettingsOpen(false)}
+        onPasswordChanged={() => {
+          setSettingsOpen(false);
+          setAuth('unauthenticated');
         }}
       />
     </div>

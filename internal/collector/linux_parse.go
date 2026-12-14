@@ -156,7 +156,33 @@ func ParseProcLoadavg(content string) (l1, l5, l15 float64, err error) {
 	return l1, l5, l15, nil
 }
 
-// ParseProcNetDev parses /proc/net/dev and sums rx/tx bytes across all non-loopback interfaces.
+var virtualInterfacePrefixes = []string{
+	"docker",
+	"veth",
+	"br-",
+	"virbr",
+	"tailscale",
+	"wg",
+	"tun",
+	"cni",
+	"flannel",
+}
+
+// IsVirtualInterface reports whether iface is a loopback, container, or tunnel interface
+// that should be excluded from physical host network totals.
+func IsVirtualInterface(name string) bool {
+	if name == "lo" {
+		return true
+	}
+	for _, prefix := range virtualInterfacePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseProcNetDev parses /proc/net/dev and sums rx/tx bytes across non-virtual interfaces.
 func ParseProcNetDev(content string) (rxBytes, txBytes uint64, err error) {
 	for _, line := range strings.Split(content, "\n") {
 		colon := strings.IndexByte(line, ':')
@@ -164,7 +190,7 @@ func ParseProcNetDev(content string) (rxBytes, txBytes uint64, err error) {
 			continue
 		}
 		iface := strings.TrimSpace(line[:colon])
-		if iface == "" || iface == "lo" {
+		if iface == "" || IsVirtualInterface(iface) {
 			continue
 		}
 		fields := strings.Fields(line[colon+1:])

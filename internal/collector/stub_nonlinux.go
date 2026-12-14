@@ -14,7 +14,7 @@ type stubCollector struct {
 	startedAt time.Time
 }
 
-func newCollector() Collector {
+func newCollector(_ Options) Collector {
 	return &stubCollector{startedAt: time.Now()}
 }
 

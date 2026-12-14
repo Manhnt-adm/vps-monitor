@@ -8,20 +8,42 @@ import (
 	"github.com/martin/vps-monitor/internal/protocol"
 )
 
+// NodeMeta holds mutable user-configured metadata and billing fields for a node.
+type NodeMeta struct {
+	Name         string
+	Region       string
+	Tags         string
+	AccentColor  string
+	Provider     string
+	Price        float64
+	Currency     string
+	BillingCycle string
+	ExpiresAt    int64
+	Notes        string
+}
+
 // NodeRecord represents a persisted monitored node and its static host metadata.
 type NodeRecord struct {
-	ID         string
-	Name       string
-	Region     string
-	Tags       string
-	TokenHash  string
-	Host       protocol.HostInfo
-	LastSeenAt int64
-	CreatedAt  int64
+	ID           string
+	Name         string
+	Region       string
+	Tags         string
+	TokenHash    string
+	AccentColor  string
+	Provider     string
+	Price        float64
+	Currency     string
+	BillingCycle string
+	ExpiresAt    int64
+	Notes        string
+	Host         protocol.HostInfo
+	LastSeenAt   int64
+	CreatedAt    int64
 }
 
 const nodeSelectColumns = `
 	id, name, region, tags, token_hash,
+	accent_color, provider, price, currency, billing_cycle, expires_at, notes,
 	os, arch, hostname, cpu_cores, mem_total_bytes, swap_total_bytes, disk_total_bytes, agent_version,
 	last_seen_at, created_at`
 
@@ -37,6 +59,13 @@ func scanNodeRecord(row rowScanner) (NodeRecord, error) {
 		&rec.Region,
 		&rec.Tags,
 		&rec.TokenHash,
+		&rec.AccentColor,
+		&rec.Provider,
+		&rec.Price,
+		&rec.Currency,
+		&rec.BillingCycle,
+		&rec.ExpiresAt,
+		&rec.Notes,
 		&rec.Host.OS,
 		&rec.Host.Arch,
 		&rec.Host.Hostname,
@@ -53,10 +82,29 @@ func scanNodeRecord(row rowScanner) (NodeRecord, error) {
 
 // CreateNode inserts a new node record with its initial SHA-256 token hash.
 func (s *Store) CreateNode(ctx context.Context, id, name, region, tags, tokenHash string, now int64) (NodeRecord, error) {
+	return s.CreateNodeWithMeta(ctx, id, NodeMeta{
+		Name:   name,
+		Region: region,
+		Tags:   tags,
+	}, tokenHash, now)
+}
+
+// CreateNodeWithMeta inserts a new node record with full metadata, billing info, and initial SHA-256 token hash.
+func (s *Store) CreateNodeWithMeta(ctx context.Context, id string, meta NodeMeta, tokenHash string, now int64) (NodeRecord, error) {
+	accent := meta.AccentColor
+	if accent == "" {
+		accent = "emerald"
+	}
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO nodes (id, name, region, tags, token_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		id, name, region, tags, tokenHash, now,
+		`INSERT INTO nodes (
+			id, name, region, tags, token_hash,
+			accent_color, provider, price, currency, billing_cycle, expires_at, notes,
+			created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, meta.Name, meta.Region, meta.Tags, tokenHash,
+		accent, meta.Provider, meta.Price, meta.Currency, meta.BillingCycle, meta.ExpiresAt, meta.Notes,
+		now,
 	)
 	if err != nil {
 		return NodeRecord{}, err
@@ -112,6 +160,37 @@ func (s *Store) UpdateNode(ctx context.Context, id, name, region, tags string) (
 		ctx,
 		`UPDATE nodes SET name = ?, region = ?, tags = ? WHERE id = ?`,
 		name, region, tags, id,
+	)
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return NodeRecord{}, err
+	}
+	if affected == 0 {
+		return NodeRecord{}, ErrNotFound
+	}
+	return s.GetNode(ctx, id)
+}
+
+// UpdateNodeWithMeta updates a node's mutable metadata and billing fields.
+func (s *Store) UpdateNodeWithMeta(ctx context.Context, id string, meta NodeMeta) (NodeRecord, error) {
+	accent := meta.AccentColor
+	if accent == "" {
+		accent = "emerald"
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE nodes
+		 SET name = ?, region = ?, tags = ?,
+		     accent_color = ?, provider = ?, price = ?, currency = ?,
+		     billing_cycle = ?, expires_at = ?, notes = ?
+		 WHERE id = ?`,
+		meta.Name, meta.Region, meta.Tags,
+		accent, meta.Provider, meta.Price, meta.Currency,
+		meta.BillingCycle, meta.ExpiresAt, meta.Notes,
+		id,
 	)
 	if err != nil {
 		return NodeRecord{}, err

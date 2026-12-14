@@ -44,14 +44,23 @@ type AgentMessage struct {
 
 // NodeView is the dashboard representation of a monitored node and its latest state.
 type NodeView struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	Region     string    `json:"region"`
-	Tags       string    `json:"tags"`
-	Online     bool      `json:"online"`
-	LastSeenAt int64     `json:"last_seen_at"`
-	Host       *HostInfo `json:"host,omitempty"`
-	Metrics    *Metrics  `json:"metrics,omitempty"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Region       string    `json:"region"`
+	Tags         string    `json:"tags"`
+	Online       bool      `json:"online"`
+	LastSeenAt   int64     `json:"last_seen_at"`
+	AccentColor  string    `json:"accent_color"`
+	Provider     string    `json:"provider"`
+	Price        float64   `json:"price"`
+	Currency     string    `json:"currency"`
+	BillingCycle string    `json:"billing_cycle"`
+	ExpiresAt    int64     `json:"expires_at"`
+	Notes        string    `json:"notes"`
+	LatencyMs    int64     `json:"latency_ms"`
+	ActiveAlerts []string  `json:"active_alerts,omitempty"`
+	Host         *HostInfo `json:"host,omitempty"`
+	Metrics      *Metrics  `json:"metrics,omitempty"`
 }
 
 // MetricPoint represents a single downsampled historical metric bucket.
@@ -65,13 +74,44 @@ type MetricPoint struct {
 	Load1         float64 `json:"load_1"`
 	NetRxBps      int64   `json:"net_rx_bps"`
 	NetTxBps      int64   `json:"net_tx_bps"`
+	LatencyMs     int64   `json:"latency_ms"`
+}
+
+// AlertConfig stores global alert thresholds, cooldowns, and Telegram notification settings.
+type AlertConfig struct {
+	Enabled          bool    `json:"enabled"`
+	CPUThreshold     float64 `json:"cpu_threshold"`
+	RAMThreshold     float64 `json:"ram_threshold"`
+	DiskThreshold    float64 `json:"disk_threshold"`
+	SwapThreshold    float64 `json:"swap_threshold"`
+	SustainSec       int     `json:"sustain_sec"`
+	CooldownMin      int     `json:"cooldown_min"`
+	RenewalWarnDays  int     `json:"renewal_warn_days"`
+	TelegramEnabled  bool    `json:"telegram_enabled"`
+	TelegramBotToken string  `json:"telegram_bot_token"`
+	TelegramChatID   string  `json:"telegram_chat_id"`
+}
+
+// AlertEvent represents a persisted or live alert state transition for a node.
+type AlertEvent struct {
+	ID        int64  `json:"id"`
+	NodeID    string `json:"node_id"`
+	NodeName  string `json:"node_name"`
+	Kind      string `json:"kind"`
+	Severity  string `json:"severity"`
+	Message   string `json:"message"`
+	Resolved  bool   `json:"resolved"`
+	CreatedAt int64  `json:"created_at"`
 }
 
 // UIMessage is the WebSocket frame broadcast from the master server to dashboard clients.
+// Supported Type values: "snapshot", "node_update", "node_created", "node_updated", "node_deleted", "alert_event".
 type UIMessage struct {
-	Type  string     `json:"type"`
-	Nodes []NodeView `json:"nodes,omitempty"`
-	Node  *NodeView  `json:"node,omitempty"`
+	Type   string      `json:"type"`
+	Nodes  []NodeView  `json:"nodes,omitempty"`
+	Node   *NodeView   `json:"node,omitempty"`
+	NodeID string      `json:"node_id,omitempty"`
+	Alert  *AlertEvent `json:"alert,omitempty"`
 }
 
 // Validate checks that an AgentMessage has a valid type, timestamp, metrics, and optional host metadata.

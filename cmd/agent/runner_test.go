@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,4 +245,149 @@ func TestAgentRun_StreamsMetricsAndReconnects(t *testing.T) {
 			t.Errorf("message %d expected Metrics, got nil", i)
 		}
 	}
+}
+
+func TestAgentRun_SlowBackoffOn401(t *testing.T) {
+	var attempts atomic.Int32
+	firstAttempt := make(chan struct{})
+	var once sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		once.Do(func() { close(firstAttempt) })
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	wsURL, err := NormalizeWSURL(srv.URL)
+	if err != nil {
+		t.Fatalf("NormalizeWSURL() error: %v", err)
+	}
+
+	// Direct streamSession check: HTTP 401 must surface ErrUnauthorized.
+	err = streamSession(context.Background(), wsURL, Config{
+		MasterURL: srv.URL,
+		Token:     "bad-token",
+		Version:   "v2.0.0-test",
+		Interval:  50 * time.Millisecond,
+	}, &stubCollector{})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("streamSession() error = %v, want errors.Is(_, ErrUnauthorized)", err)
+	}
+
+	// Backoff check: ErrUnauthorized uses slow 5m backoff; other errors use <= maxBackoff*1.2.
+	if got := backoffForError(ErrUnauthorized, 0); got != 5*time.Minute {
+		t.Fatalf("backoffForError(ErrUnauthorized) = %v, want 5m", got)
+	}
+	if got := backoffForError(errors.New("transient"), 0); got > 2*time.Second {
+		t.Fatalf("backoffForError(transient) = %v, want <= 2s", got)
+	}
+
+	// Run loop check: after first 401, agent must sleep in 5m backoff and NOT hammer the server.
+	attempts.Store(0)
+	firstAttempt = make(chan struct{})
+	once = sync.Once{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			MasterURL: srv.URL,
+			Token:     "bad-token",
+			Version:   "v2.0.0-test",
+			Interval:  20 * time.Millisecond,
+		}, &stubCollector{})
+	}()
+
+	select {
+	case <-firstAttempt:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first 401 dial attempt")
+	}
+
+	// Wait long enough that a 1s/2s or tight loop would have retried if slow backoff wasn't used,
+	// while keeping the test fast.
+	time.Sleep(150 * time.Millisecond)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 dial attempt during 5m backoff window, got %d", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Run() to exit on cancel")
+	}
+}
+
+func TestAgentRun_RespondsToServerPingWithPong(t *testing.T) {
+	pongReceived := make(chan string, 1)
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		conn.SetPongHandler(func(appData string) error {
+			select {
+			case pongReceived <- appData:
+			default:
+			}
+			return nil
+		})
+
+		// Read first frame so session is established.
+		var msg protocol.AgentMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+
+		// Send Ping frame to agent; agent's PingHandler must reply with Pong.
+		if err := conn.WriteControl(websocket.PingMessage, []byte("rtt-probe"), time.Now().Add(time.Second)); err != nil {
+			return
+		}
+
+		// Pump reads so PongHandler runs.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			MasterURL: srv.URL,
+			Token:     "valid-token",
+			Version:   "v2.0.0-test",
+			Interval:  50 * time.Millisecond,
+		}, &stubCollector{})
+	}()
+
+	select {
+	case payload := <-pongReceived:
+		if payload != "rtt-probe" {
+			t.Fatalf("pong payload = %q, want %q", payload, "rtt-probe")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Pong response from agent")
+	}
+
+	cancel()
+	<-done
 }

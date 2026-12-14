@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -47,6 +48,9 @@ func Open(dbPath string) (*Store, error) {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA foreign_keys = ON;",
+		"PRAGMA cache_size = -4000;",
+		"PRAGMA journal_size_limit = 67108864;",
+		"PRAGMA auto_vacuum = INCREMENTAL;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -69,6 +73,12 @@ func (s *Store) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// CheckpointWAL truncates the SQLite WAL file to reclaim disk space after pruning.
+func (s *Store) CheckpointWAL(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	return err
 }
 
 func migrate(db *sql.DB) error {
@@ -110,7 +120,78 @@ CREATE TABLE IF NOT EXISTS metric_samples (
 );
 
 CREATE INDEX IF NOT EXISTS idx_metric_samples_ts ON metric_samples(ts);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+	node_name TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	severity TEXT NOT NULL,
+	message TEXT NOT NULL,
+	resolved INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_events_created_at ON alert_events(created_at DESC);
 `
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+
+	nodeAdditions := []struct {
+		col string
+		ddl string
+	}{
+		{"accent_color", "TEXT NOT NULL DEFAULT 'emerald'"},
+		{"provider", "TEXT NOT NULL DEFAULT ''"},
+		{"price", "REAL NOT NULL DEFAULT 0"},
+		{"currency", "TEXT NOT NULL DEFAULT ''"},
+		{"billing_cycle", "TEXT NOT NULL DEFAULT ''"},
+		{"expires_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"notes", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, add := range nodeAdditions {
+		if err := ensureColumn(db, "nodes", add.col, add.ddl); err != nil {
+			return err
+		}
+	}
+
+	if err := ensureColumn(db, "metric_samples", "latency_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func ensureColumn(db *sql.DB, table, column, ddlType string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			typ     string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan %s table_info: %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s table_info: %w", table, err)
+	}
+
+	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, ddlType)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }

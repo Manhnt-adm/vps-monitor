@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/martin/vps-monitor/internal/alerts"
 	"github.com/martin/vps-monitor/internal/api"
 	"github.com/martin/vps-monitor/internal/auth"
 	"github.com/martin/vps-monitor/internal/hub"
@@ -24,10 +25,11 @@ import (
 const testAdminPassword = "test-admin-password-123"
 
 type testEnv struct {
-	st     *store.Store
-	hub    *hub.Hub
-	srv    *httptest.Server
-	cancel context.CancelFunc
+	st          *store.Store
+	hub         *hub.Hub
+	alertEngine *alerts.Engine
+	srv         *httptest.Server
+	cancel      context.CancelFunc
 }
 
 func setupTestEnv(t *testing.T, trustProxy, insecureDev bool) *testEnv {
@@ -39,7 +41,7 @@ func setupTestEnv(t *testing.T, trustProxy, insecureDev bool) *testEnv {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	_, sessionSecret, err := auth.EnsureBootstrapAuth(ctx, st, testAdminPassword)
+	_, sessionSecret, sessionEpoch, err := auth.EnsureBootstrapAuth(ctx, st, testAdminPassword)
 	if err != nil {
 		cancel()
 		_ = st.Close()
@@ -47,6 +49,11 @@ func setupTestEnv(t *testing.T, trustProxy, insecureDev bool) *testEnv {
 	}
 
 	h := hub.New(st, 10*time.Millisecond, 2*time.Second)
+	alertEngine := alerts.NewEngine(st, func(ev protocol.AlertEvent) {
+		h.BroadcastAlert(ev)
+	})
+	h.SetAlertEngine(alertEngine)
+
 	if err := h.LoadNodes(ctx); err != nil {
 		cancel()
 		_ = st.Close()
@@ -61,8 +68,10 @@ func setupTestEnv(t *testing.T, trustProxy, insecureDev bool) *testEnv {
 
 	router := api.NewRouter(api.Config{
 		SessionSecret: sessionSecret,
+		SessionEpoch:  sessionEpoch,
 		TrustProxy:    trustProxy,
 		InsecureDev:   insecureDev,
+		AlertEngine:   alertEngine,
 	}, st, h, limiter, staticFS)
 
 	srv := httptest.NewServer(router)
@@ -73,11 +82,26 @@ func setupTestEnv(t *testing.T, trustProxy, insecureDev bool) *testEnv {
 	})
 
 	return &testEnv{
-		st:     st,
-		hub:    h,
-		srv:    srv,
-		cancel: cancel,
+		st:          st,
+		hub:         h,
+		alertEngine: alertEngine,
+		srv:         srv,
+		cancel:      cancel,
 	}
+}
+
+type sameOriginTransport struct {
+	base http.RoundTripper
+}
+
+func (t sameOriginTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+		if r.Header.Get("Sec-Fetch-Site") == "" && r.Header.Get("Origin") == "" {
+			r = r.Clone(r.Context())
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+	}
+	return t.base.RoundTrip(r)
 }
 
 func newClientWithJar(t *testing.T) *http.Client {
@@ -86,7 +110,10 @@ func newClientWithJar(t *testing.T) *http.Client {
 	if err != nil {
 		t.Fatalf("cookiejar.New: %v", err)
 	}
-	return &http.Client{Jar: jar}
+	return &http.Client{
+		Jar:       jar,
+		Transport: sameOriginTransport{base: http.DefaultTransport},
+	}
 }
 
 func loginClient(t *testing.T, srvURL string, client *http.Client) {
@@ -181,6 +208,7 @@ func TestAuthLoginRateLimitAndCookies(t *testing.T) {
 
 	// /api/auth/logout clears cookie.
 	logoutReq, _ := http.NewRequest(http.MethodPost, env2.srv.URL+"/api/auth/logout", nil)
+	logoutReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	logoutReq.AddCookie(sessionCookie)
 	logoutResp, err := http.DefaultClient.Do(logoutReq)
 	if err != nil {
@@ -431,14 +459,17 @@ func TestAgentWSAndUIBroadcast(t *testing.T) {
 		t.Fatalf("expected agent WS to close on >16KB frame")
 	}
 
-	// Disconnect marks online: false via node_update.
+	// Disconnect marks online: false via node_update (skip any alert_event emitted on offline).
 	var offUpd protocol.UIMessage
-	_ = uiConn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if err := uiConn.ReadJSON(&offUpd); err != nil {
-		t.Fatalf("read offline node_update: %v", err)
-	}
-	if offUpd.Type != "node_update" || offUpd.Node == nil || offUpd.Node.Online {
-		t.Fatalf("expected online=false node_update, got %+v", offUpd)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_ = uiConn.SetReadDeadline(deadline)
+		if err := uiConn.ReadJSON(&offUpd); err != nil {
+			t.Fatalf("read offline node_update: %v", err)
+		}
+		if offUpd.Type == "node_update" && offUpd.Node != nil && !offUpd.Node.Online {
+			break
+		}
 	}
 }
 
@@ -464,6 +495,9 @@ func TestSecurityHeadersAndOriginCheck(t *testing.T) {
 	}
 	if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'self'") {
 		t.Fatalf("Content-Security-Policy = %q, missing default-src 'self'", got)
+	}
+	if got := resp.Header.Get("Permissions-Policy"); !strings.Contains(got, "camera=()") {
+		t.Fatalf("Permissions-Policy = %q, missing camera=()", got)
 	}
 
 	// /api/ui/ws with mismatched Origin -> 403 Forbidden (Review Focus #3).
@@ -541,4 +575,384 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 		t.Fatalf("url.Parse: %v", err)
 	}
 	return u
+}
+
+func dialUIWS(t *testing.T, srvURL string, cookies []*http.Cookie) *websocket.Conn {
+	t.Helper()
+	uiHdr := http.Header{
+		"Origin": []string{srvURL},
+	}
+	for _, c := range cookies {
+		uiHdr.Add("Cookie", c.Name+"="+c.Value)
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(srvURL, "/api/ui/ws"), uiHdr)
+	if err != nil {
+		t.Fatalf("dial ui ws: %v", err)
+	}
+	return conn
+}
+
+func TestLogoutAndPasswordChangeRevokeSessionsAndWS(t *testing.T) {
+	env := setupTestEnv(t, false, true)
+	client := newClientWithJar(t)
+	loginClient(t, env.srv.URL, client)
+
+	// Capture stolen cookie before logout.
+	stolenCookies := client.Jar.Cookies(mustParseURL(t, env.srv.URL))
+	if len(stolenCookies) == 0 {
+		t.Fatalf("expected session cookie")
+	}
+
+	uiConn := dialUIWS(t, env.srv.URL, stolenCookies)
+	defer uiConn.Close()
+
+	var snap protocol.UIMessage
+	_ = uiConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := uiConn.ReadJSON(&snap); err != nil || snap.Type != "snapshot" {
+		t.Fatalf("expected initial snapshot, got err=%v msg=%+v", err, snap)
+	}
+
+	// Logout revokes session_epoch and closes active UI WS.
+	logoutResp, err := client.Post(env.srv.URL+"/api/auth/logout", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/auth/logout: %v", err)
+	}
+	_ = logoutResp.Body.Close()
+
+	_ = uiConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := uiConn.ReadMessage(); err == nil {
+		t.Fatalf("expected UI WS to close immediately on logout")
+	}
+
+	// Stolen cookie must be rejected with 401.
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/nodes", nil)
+	for _, c := range stolenCookies {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/nodes with stolen cookie: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for stolen cookie after logout, got %d", resp.StatusCode)
+	}
+
+	// Re-login and test change-password revocation.
+	loginClient(t, env.srv.URL, client)
+	cookies2 := client.Jar.Cookies(mustParseURL(t, env.srv.URL))
+	uiConn2 := dialUIWS(t, env.srv.URL, cookies2)
+	defer uiConn2.Close()
+	_ = uiConn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := uiConn2.ReadJSON(&snap); err != nil {
+		t.Fatalf("read snapshot 2: %v", err)
+	}
+
+	newPass := "new-admin-password-456"
+	cpPayload, _ := json.Marshal(map[string]string{
+		"current_password": testAdminPassword,
+		"new_password":     newPass,
+	})
+	cpResp, err := client.Post(env.srv.URL+"/api/auth/change-password", "application/json", bytes.NewReader(cpPayload))
+	if err != nil {
+		t.Fatalf("POST /api/auth/change-password: %v", err)
+	}
+	_ = cpResp.Body.Close()
+	if cpResp.StatusCode != http.StatusOK {
+		t.Fatalf("change-password status = %d, want 200", cpResp.StatusCode)
+	}
+
+	_ = uiConn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := uiConn2.ReadMessage(); err == nil {
+		t.Fatalf("expected UI WS to close immediately on change-password")
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/nodes", nil)
+	for _, c := range cookies2 {
+		req2.AddCookie(c)
+	}
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET /api/nodes with cookie2: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for old cookie after change-password, got %d", resp2.StatusCode)
+	}
+
+	// New password can log in.
+	loginBody, _ := json.Marshal(map[string]string{"password": newPass})
+	loginResp, err := client.Post(env.srv.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("login with new password: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login with new password status = %d, want 200", loginResp.StatusCode)
+	}
+}
+
+func TestSlowUIClientDoesNotBlockBroadcast(t *testing.T) {
+	env := setupTestEnv(t, false, true)
+	client := newClientWithJar(t)
+	loginClient(t, env.srv.URL, client)
+	cookies := client.Jar.Cookies(mustParseURL(t, env.srv.URL))
+
+	slowUI := dialUIWS(t, env.srv.URL, cookies)
+	defer slowUI.Close()
+	fastUI := dialUIWS(t, env.srv.URL, cookies)
+	defer fastUI.Close()
+
+	// Drain initial snapshot on fastUI; leave slowUI unread.
+	var snap protocol.UIMessage
+	_ = fastUI.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := fastUI.ReadJSON(&snap); err != nil {
+		t.Fatalf("fastUI read snapshot: %v", err)
+	}
+
+	// Read fastUI concurrently while broadcasting 60 updates (>32 queue cap).
+	fastGot := make(chan int, 1)
+	go func() {
+		count := 0
+		for count < 20 {
+			var msg protocol.UIMessage
+			_ = fastUI.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if err := fastUI.ReadJSON(&msg); err != nil {
+				break
+			}
+			if msg.Type == "node_updated" {
+				count++
+			}
+		}
+		fastGot <- count
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 60; i++ {
+			env.hub.BroadcastNodeUpdated(protocol.NodeView{
+				ID:     "node-1",
+				Name:   "vps-test",
+				Online: true,
+			})
+			time.Sleep(1 * time.Millisecond)
+		}
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("broadcasts blocked due to slow UI client")
+	}
+
+	if got := <-fastGot; got < 20 {
+		t.Fatalf("fastUI only received %d updates, want >= 20", got)
+	}
+}
+
+func TestCSRFStrictOriginAndSecFetchSite(t *testing.T) {
+	env := setupTestEnv(t, false, false) // InsecureDev = false
+	client := newClientWithJar(t)
+	loginClient(t, env.srv.URL, client)
+
+	cookies := client.Jar.Cookies(mustParseURL(t, env.srv.URL))
+	if len(cookies) == 0 {
+		t.Fatalf("expected session cookie")
+	}
+	host := mustParseURL(t, env.srv.URL).Host
+
+	doMutate := func(origin, secFetch string) int {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{"name": "csrf-node"})
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/nodes", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if secFetch != "" {
+			req.Header.Set("Sec-Fetch-Site", secFetch)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("doMutate: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := doMutate("", "cross-site"); got != http.StatusForbidden {
+		t.Fatalf("cross-site Sec-Fetch-Site status = %d, want 403", got)
+	}
+	if got := doMutate("http://"+host, ""); got != http.StatusForbidden {
+		t.Fatalf("http:// Origin when !InsecureDev status = %d, want 403", got)
+	}
+	if got := doMutate("https://evil.example", ""); got != http.StatusForbidden {
+		t.Fatalf("evil Origin status = %d, want 403", got)
+	}
+	if got := doMutate("", ""); got != http.StatusForbidden {
+		t.Fatalf("missing both Origin and Sec-Fetch-Site with cookie status = %d, want 403", got)
+	}
+	if got := doMutate("https://"+host, "same-origin"); got != http.StatusCreated {
+		t.Fatalf("valid https Origin + same-origin status = %d, want 201", got)
+	}
+}
+
+func TestAlertsConfigAndEventsEndpoints(t *testing.T) {
+	env := setupTestEnv(t, false, true)
+	client := newClientWithJar(t)
+	loginClient(t, env.srv.URL, client)
+
+	// PUT alert settings with bot token.
+	putBody, _ := json.Marshal(protocol.AlertConfig{
+		Enabled:          true,
+		CPUThreshold:     85,
+		RAMThreshold:     80,
+		DiskThreshold:    90,
+		SwapThreshold:    85,
+		SustainSec:       30,
+		CooldownMin:      15,
+		RenewalWarnDays:  7,
+		TelegramEnabled:  true,
+		TelegramBotToken: "123456:secret-token",
+		TelegramChatID:   "-100999",
+	})
+	putReq, _ := http.NewRequest(http.MethodPut, env.srv.URL+"/api/settings/alerts", bytes.NewReader(putBody))
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /api/settings/alerts: %v", err)
+	}
+	var putOut protocol.AlertConfig
+	_ = json.NewDecoder(putResp.Body).Decode(&putOut)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200", putResp.StatusCode)
+	}
+	if putOut.TelegramBotToken != "***" {
+		t.Fatalf("expected masked token ***, got %q", putOut.TelegramBotToken)
+	}
+
+	// GET masks token.
+	getResp, err := client.Get(env.srv.URL + "/api/settings/alerts")
+	if err != nil {
+		t.Fatalf("GET /api/settings/alerts: %v", err)
+	}
+	var getOut protocol.AlertConfig
+	_ = json.NewDecoder(getResp.Body).Decode(&getOut)
+	_ = getResp.Body.Close()
+	if getOut.TelegramBotToken != "***" || getOut.CPUThreshold != 85 {
+		t.Fatalf("unexpected GET /api/settings/alerts: %+v", getOut)
+	}
+
+	// PUT with "***" preserves original secret token.
+	putBody2, _ := json.Marshal(protocol.AlertConfig{
+		Enabled:          true,
+		CPUThreshold:     75,
+		TelegramEnabled:  true,
+		TelegramBotToken: "***",
+		TelegramChatID:   "-100999",
+	})
+	putReq2, _ := http.NewRequest(http.MethodPut, env.srv.URL+"/api/settings/alerts", bytes.NewReader(putBody2))
+	putReq2.Header.Set("Content-Type", "application/json")
+	putResp2, _ := client.Do(putReq2)
+	_ = putResp2.Body.Close()
+	if putResp2.StatusCode != http.StatusOK {
+		t.Fatalf("PUT 2 status = %d, want 200", putResp2.StatusCode)
+	}
+	storedCfg, err := env.alertEngine.LoadConfig(context.Background())
+	if err != nil || storedCfg.TelegramBotToken != "123456:secret-token" || storedCfg.CPUThreshold != 75 {
+		t.Fatalf("expected preserved token and updated CPU threshold, got %+v err=%v", storedCfg, err)
+	}
+
+	// Create node first (alert_events has FK on nodes.id), insert alert event, and verify GET /api/alerts.
+	if _, err := env.st.CreateNode(context.Background(), "node-1", "vps-1", "sg", "", auth.HashToken("tok-alert-1"), time.Now().Unix()); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+	_, err = env.st.InsertAlertEvent(context.Background(), protocol.AlertEvent{
+		NodeID:    "node-1",
+		NodeName:  "vps-1",
+		Kind:      "cpu",
+		Severity:  "warning",
+		Message:   "CPU cao 95%",
+		CreatedAt: time.Now().Unix(),
+	})
+	if err != nil {
+		t.Fatalf("InsertAlertEvent: %v", err)
+	}
+
+	alertsResp, err := client.Get(env.srv.URL + "/api/alerts?limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/alerts: %v", err)
+	}
+	var alertsOut struct {
+		Events []protocol.AlertEvent `json:"events"`
+	}
+	_ = json.NewDecoder(alertsResp.Body).Decode(&alertsOut)
+	_ = alertsResp.Body.Close()
+	if alertsResp.StatusCode != http.StatusOK || len(alertsOut.Events) != 1 || alertsOut.Events[0].Kind != "cpu" {
+		t.Fatalf("unexpected GET /api/alerts response: status=%d body=%+v", alertsResp.StatusCode, alertsOut)
+	}
+}
+
+func TestNodeBillingFieldsAndValidation(t *testing.T) {
+	env := setupTestEnv(t, false, true)
+	client := newClientWithJar(t)
+	loginClient(t, env.srv.URL, client)
+
+	// Reject oversized name > 80 chars.
+	badName, _ := json.Marshal(map[string]any{"name": strings.Repeat("x", 81)})
+	r1, _ := client.Post(env.srv.URL+"/api/nodes", "application/json", bytes.NewReader(badName))
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >80 char name, got %d", r1.StatusCode)
+	}
+
+	// Reject invalid accent_color.
+	badColor, _ := json.Marshal(map[string]any{"name": "vps", "accent_color": "neon-pink"})
+	r2, _ := client.Post(env.srv.URL+"/api/nodes", "application/json", bytes.NewReader(badColor))
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid accent_color, got %d", r2.StatusCode)
+	}
+
+	// Reject negative price.
+	badPrice, _ := json.Marshal(map[string]any{"name": "vps", "price": -5})
+	r3, _ := client.Post(env.srv.URL+"/api/nodes", "application/json", bytes.NewReader(badPrice))
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative price, got %d", r3.StatusCode)
+	}
+
+	// Valid creation with billing fields.
+	goodPayload, _ := json.Marshal(map[string]any{
+		"name":          "hetzner-fsn1",
+		"region":        "de",
+		"tags":          "prod,web",
+		"accent_color":  "amber",
+		"provider":      "Hetzner",
+		"price":         4.5,
+		"currency":      "EUR",
+		"billing_cycle": "monthly",
+		"expires_at":    1800000000,
+		"notes":         "EU primary node",
+	})
+	resp, err := client.Post(env.srv.URL+"/api/nodes", "application/json", bytes.NewReader(goodPayload))
+	if err != nil {
+		t.Fatalf("POST /api/nodes: %v", err)
+	}
+	var created struct {
+		Node protocol.NodeView `json:"node"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST status = %d, want 201", resp.StatusCode)
+	}
+	if created.Node.AccentColor != "amber" || created.Node.Provider != "Hetzner" || created.Node.Price != 4.5 || created.Node.ExpiresAt != 1800000000 {
+		t.Fatalf("unexpected created node metadata: %+v", created.Node)
+	}
 }

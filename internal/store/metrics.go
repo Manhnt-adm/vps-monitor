@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 
 	"github.com/martin/vps-monitor/internal/protocol"
 )
@@ -23,8 +24,8 @@ func (s *Store) InsertSample(ctx context.Context, nodeID string, ts int64, m pro
 		ctx,
 		`INSERT INTO metric_samples (
 			node_id, ts, cpu_percent, mem_used_bytes, swap_used_bytes,
-			disk_used_bytes, load_1, net_rx_bps, net_tx_bps
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			disk_used_bytes, load_1, net_rx_bps, net_tx_bps, latency_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 		ON CONFLICT(node_id, ts) DO UPDATE SET
 			cpu_percent = excluded.cpu_percent,
 			mem_used_bytes = excluded.mem_used_bytes,
@@ -32,7 +33,8 @@ func (s *Store) InsertSample(ctx context.Context, nodeID string, ts int64, m pro
 			disk_used_bytes = excluded.disk_used_bytes,
 			load_1 = excluded.load_1,
 			net_rx_bps = excluded.net_rx_bps,
-			net_tx_bps = excluded.net_tx_bps`,
+			net_tx_bps = excluded.net_tx_bps,
+			latency_ms = excluded.latency_ms`,
 		nodeID,
 		ts,
 		m.CPUPercent,
@@ -44,6 +46,85 @@ func (s *Store) InsertSample(ctx context.Context, nodeID string, ts int64, m pro
 		m.NetTxBps,
 	)
 	return err
+}
+
+// PersistSampleAndTouch atomically persists a metric sample (including WebSocket RTT latency)
+// and updates the node's last_seen_at (and static host metadata when host is non-nil) in a single transaction.
+func (s *Store) PersistSampleAndTouch(ctx context.Context, nodeID string, host *protocol.HostInfo, ts int64, m protocol.Metrics, latencyMs int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
+	if host != nil {
+		res, err = tx.ExecContext(
+			ctx,
+			`UPDATE nodes
+			 SET os = ?, arch = ?, hostname = ?, cpu_cores = ?,
+			     mem_total_bytes = ?, swap_total_bytes = ?, disk_total_bytes = ?,
+			     agent_version = ?, last_seen_at = ?
+			 WHERE id = ?`,
+			host.OS,
+			host.Arch,
+			host.Hostname,
+			host.CPUCores,
+			host.MemTotalBytes,
+			host.SwapTotalBytes,
+			host.DiskTotalBytes,
+			host.AgentVersion,
+			ts,
+			nodeID,
+		)
+	} else {
+		res, err = tx.ExecContext(
+			ctx,
+			`UPDATE nodes SET last_seen_at = ? WHERE id = ?`,
+			ts, nodeID,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO metric_samples (
+			node_id, ts, cpu_percent, mem_used_bytes, swap_used_bytes,
+			disk_used_bytes, load_1, net_rx_bps, net_tx_bps, latency_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(node_id, ts) DO UPDATE SET
+			cpu_percent = excluded.cpu_percent,
+			mem_used_bytes = excluded.mem_used_bytes,
+			swap_used_bytes = excluded.swap_used_bytes,
+			disk_used_bytes = excluded.disk_used_bytes,
+			load_1 = excluded.load_1,
+			net_rx_bps = excluded.net_rx_bps,
+			net_tx_bps = excluded.net_tx_bps,
+			latency_ms = excluded.latency_ms`,
+		nodeID,
+		ts,
+		m.CPUPercent,
+		m.MemUsedBytes,
+		m.SwapUsedBytes,
+		m.DiskUsedBytes,
+		m.Load1,
+		m.NetRxBps,
+		m.NetTxBps,
+		latencyMs,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // QueryMetrics returns downsampled historical metric points for rangeStr ("1h", "24h", or "7d").
@@ -65,7 +146,8 @@ func (s *Store) QueryMetrics(ctx context.Context, nodeID, rangeStr string, now i
 			CAST(ROUND(AVG(disk_used_bytes)) AS INTEGER),
 			AVG(load_1),
 			CAST(ROUND(AVG(net_rx_bps)) AS INTEGER),
-			CAST(ROUND(AVG(net_tx_bps)) AS INTEGER)
+			CAST(ROUND(AVG(net_tx_bps)) AS INTEGER),
+			CAST(ROUND(AVG(latency_ms)) AS INTEGER)
 		FROM metric_samples
 		WHERE node_id = ? AND ts >= ? AND ts <= ?
 		GROUP BY (ts / ?)
@@ -95,6 +177,7 @@ func (s *Store) QueryMetrics(ctx context.Context, nodeID, rangeStr string, now i
 			&pt.Load1,
 			&pt.NetRxBps,
 			&pt.NetTxBps,
+			&pt.LatencyMs,
 		); err != nil {
 			return nil, err
 		}
@@ -106,11 +189,21 @@ func (s *Store) QueryMetrics(ctx context.Context, nodeID, rangeStr string, now i
 	return points, nil
 }
 
-// PruneMetricsOlderThan deletes metric samples strictly older than cutoffUnix and returns the deleted row count.
+// PruneMetricsOlderThan deletes metric samples strictly older than cutoffUnix,
+// checkpoints the WAL when rows were removed, and returns the deleted row count.
 func (s *Store) PruneMetricsOlderThan(ctx context.Context, cutoffUnix int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM metric_samples WHERE ts < ?`, cutoffUnix)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if deleted > 0 {
+		if err := s.CheckpointWAL(ctx); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
 }

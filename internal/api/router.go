@@ -8,44 +8,71 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/martin/vps-monitor/internal/alerts"
 	"github.com/martin/vps-monitor/internal/auth"
 	"github.com/martin/vps-monitor/internal/hub"
 	"github.com/martin/vps-monitor/internal/store"
 )
 
-const cspHeader = "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+const (
+	cspHeader         = "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+	permissionsPolicy = "camera=(), microphone=(), geolocation=()"
+	bcryptConcurrency = 2
+)
 
 // Config configures the HTTP/WebSocket API router.
 type Config struct {
-	SessionSecret []byte
-	TrustProxy    bool
-	InsecureDev   bool
+	SessionSecret    []byte
+	SessionEpoch     int64
+	ProxyMode        string
+	TrustProxy       bool
+	InsecureDev      bool
+	AgentAuthLimiter *auth.LoginLimiter
+	AlertEngine      *alerts.Engine
 }
 
 type server struct {
-	cfg      Config
-	st       *store.Store
-	hub      *hub.Hub
-	limiter  *auth.LoginLimiter
-	staticFS fs.FS
+	cfg          Config
+	st           *store.Store
+	hub          *hub.Hub
+	limiter      *auth.LoginLimiter
+	agentLimiter *auth.LoginLimiter
+	alerts       *alerts.Engine
+	staticFS     fs.FS
+	sessionEpoch atomic.Int64
+	bcryptSem    chan struct{}
 }
 
 // NewRouter constructs the hardened HTTP handler for REST, WebSockets, and the embedded SPA.
 func NewRouter(cfg Config, st *store.Store, h *hub.Hub, limiter *auth.LoginLimiter, staticFS fs.FS) http.Handler {
-	s := &server{
-		cfg:      cfg,
-		st:       st,
-		hub:      h,
-		limiter:  limiter,
-		staticFS: staticFS,
+	agentLimiter := cfg.AgentAuthLimiter
+	if agentLimiter == nil {
+		agentLimiter = auth.NewTokenFailureLimiter(10, 5*time.Minute)
 	}
+	s := &server{
+		cfg:          cfg,
+		st:           st,
+		hub:          h,
+		limiter:      limiter,
+		agentLimiter: agentLimiter,
+		alerts:       cfg.AlertEngine,
+		staticFS:     staticFS,
+		bcryptSem:    make(chan struct{}, bcryptConcurrency),
+	}
+	epoch := cfg.SessionEpoch
+	if epoch < 1 {
+		epoch = 1
+	}
+	s.sessionEpoch.Store(epoch)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.handleLogout))
+	mux.HandleFunc("POST /api/auth/change-password", s.requireAuth(s.handleChangePassword))
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleMe))
 
 	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
@@ -55,21 +82,40 @@ func NewRouter(cfg Config, st *store.Store, h *hub.Hub, limiter *auth.LoginLimit
 	mux.HandleFunc("POST /api/nodes/{id}/rotate-token", s.requireAuth(s.handleRotateToken))
 	mux.HandleFunc("GET /api/nodes/{id}/metrics", s.requireAuth(s.handleGetMetrics))
 
+	mux.HandleFunc("GET /api/settings/alerts", s.requireAuth(s.handleGetAlertSettings))
+	mux.HandleFunc("PUT /api/settings/alerts", s.requireAuth(s.handlePutAlertSettings))
+	mux.HandleFunc("POST /api/settings/alerts/test-telegram", s.requireAuth(s.handleTestTelegram))
+	mux.HandleFunc("GET /api/alerts", s.requireAuth(s.handleListAlerts))
+
 	mux.HandleFunc("GET /api/agent/ws", s.handleAgentWS)
 	mux.HandleFunc("GET /api/ui/ws", s.handleUIWS)
 
 	mux.HandleFunc("/", s.handleStatic)
 
-	return securityHeadersMiddleware(s.originCheckMiddleware(mux))
+	return s.securityHeadersMiddleware(s.originCheckMiddleware(mux))
 }
 
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func (s *server) proxyMode() string {
+	if s.cfg.ProxyMode != "" {
+		return s.cfg.ProxyMode
+	}
+	if s.cfg.TrustProxy {
+		return auth.ProxyModeCloudflare
+	}
+	return auth.ProxyModeNone
+}
+
+func (s *server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", permissionsPolicy)
 		h.Set("Content-Security-Policy", cspHeader)
+		if !s.cfg.InsecureDev {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -77,19 +123,42 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 func (s *server) originCheckMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
-			if origin := r.Header.Get("Origin"); origin != "" && !originMatchesHost(origin, r.Host) {
+			secFetch := r.Header.Get("Sec-Fetch-Site")
+			if secFetch != "" && secFetch != "same-origin" {
+				writeError(w, http.StatusForbidden, "cross-site request rejected")
+				return
+			}
+
+			origin := r.Header.Get("Origin")
+			if origin != "" && !originMatchesRequest(origin, r.Host, s.cfg.InsecureDev) {
 				writeError(w, http.StatusForbidden, "origin mismatch")
 				return
+			}
+
+			if origin == "" && secFetch == "" {
+				if _, err := r.Cookie(auth.SessionCookieName); err == nil {
+					writeError(w, http.StatusForbidden, "missing origin or sec-fetch-site")
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func originMatchesHost(origin, host string) bool {
+func originMatchesRequest(origin, host string, insecureDev bool) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
 		return false
+	}
+	if !insecureDev {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
+	} else {
+		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
 	}
 	return strings.EqualFold(u.Host, host)
 }
@@ -97,7 +166,7 @@ func originMatchesHost(origin, host string) bool {
 func (s *server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(auth.SessionCookieName)
-		if err != nil || !auth.VerifySession(s.cfg.SessionSecret, c.Value, time.Now()) {
+		if err != nil || !auth.VerifySession(s.cfg.SessionSecret, s.sessionEpoch.Load(), c.Value, time.Now()) {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

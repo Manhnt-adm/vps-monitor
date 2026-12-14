@@ -1,3 +1,5 @@
+export type AccentColor = 'emerald' | 'amber' | 'purple' | 'blue' | 'rose' | 'slate';
+
 export interface HostInfo {
   os: string;
   arch: string;
@@ -31,6 +33,15 @@ export interface NodeView {
   tags: string;
   online: boolean;
   last_seen_at: number;
+  accent_color?: AccentColor | string;
+  provider?: string;
+  price?: number;
+  currency?: string;
+  billing_cycle?: string;
+  expires_at?: number;
+  notes?: string;
+  latency_ms?: number;
+  active_alerts?: string[];
   host?: HostInfo;
   metrics?: Metrics | null;
 }
@@ -45,31 +56,69 @@ export interface MetricPoint {
   load_1: number;
   net_rx_bps: number;
   net_tx_bps: number;
+  latency_ms: number;
+}
+
+export interface AlertConfig {
+  enabled: boolean;
+  cpu_threshold: number;
+  ram_threshold: number;
+  disk_threshold: number;
+  swap_threshold: number;
+  sustain_sec: number;
+  cooldown_min: number;
+  renewal_warn_days: number;
+  telegram_enabled: boolean;
+  telegram_bot_token: string;
+  telegram_chat_id: string;
+}
+
+export interface AlertEvent {
+  id: number;
+  node_id: string;
+  node_name: string;
+  kind: string;
+  severity: string;
+  message: string;
+  resolved: boolean;
+  created_at: number;
 }
 
 export interface UIMessage {
-  type: 'snapshot' | 'node_update';
+  type:
+    | 'snapshot'
+    | 'node_update'
+    | 'node_created'
+    | 'node_updated'
+    | 'node_deleted'
+    | 'alert_event';
   nodes?: NodeView[];
   node?: NodeView;
+  node_id?: string;
+  alert?: AlertEvent;
 }
 
 export type TimeRange = '1h' | '24h' | '7d';
 
-export interface CreateNodePayload {
+export interface NodeMetaPayload {
   name: string;
   region: string;
   tags: string;
+  accent_color?: AccentColor | string;
+  provider?: string;
+  price?: number;
+  currency?: string;
+  billing_cycle?: string;
+  expires_at?: number;
+  notes?: string;
 }
+
+export type CreateNodePayload = NodeMetaPayload;
+export type UpdateNodePayload = NodeMetaPayload;
 
 export interface CreateNodeResponse {
   node: NodeView;
   agent_token: string;
-}
-
-export interface UpdateNodePayload {
-  name: string;
-  region: string;
-  tags: string;
 }
 
 export interface RotateTokenResponse {
@@ -146,6 +195,16 @@ export const api = {
     });
   },
 
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    await request<unknown>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    });
+  },
+
   async listNodes(): Promise<NodeView[]> {
     const data = await request<NodeView[] | { nodes: NodeView[] }>('/api/nodes');
     return Array.isArray(data) ? data : data.nodes ?? [];
@@ -197,6 +256,31 @@ export const api = {
     );
     return Array.isArray(data) ? data : data.points ?? [];
   },
+
+  async getAlertConfig(): Promise<AlertConfig> {
+    return request<AlertConfig>('/api/settings/alerts');
+  },
+
+  async saveAlertConfig(cfg: AlertConfig): Promise<AlertConfig> {
+    return request<AlertConfig>('/api/settings/alerts', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    });
+  },
+
+  async testTelegram(): Promise<{ ok?: boolean; message?: string }> {
+    return request<{ ok?: boolean; message?: string }>(
+      '/api/settings/alerts/test-telegram',
+      { method: 'POST' }
+    );
+  },
+
+  async listAlertEvents(limit = 50): Promise<AlertEvent[]> {
+    const data = await request<AlertEvent[] | { events: AlertEvent[] }>(
+      `/api/alerts?limit=${limit}`
+    );
+    return Array.isArray(data) ? data : data.events ?? [];
+  },
 };
 
 export type WSStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
@@ -204,6 +288,10 @@ export type WSStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnect
 export interface UIWebSocketHandlers {
   onSnapshot: (nodes: NodeView[]) => void;
   onNodeUpdate: (node: NodeView) => void;
+  onNodeCreated?: (node: NodeView) => void;
+  onNodeUpdated?: (node: NodeView) => void;
+  onNodeDeleted?: (nodeId: string) => void;
+  onAlertEvent?: (alert: AlertEvent) => void;
   onStatusChange: (status: WSStatus) => void;
   onAuthError?: () => void;
 }
@@ -242,6 +330,14 @@ export function connectUIWebSocket(handlers: UIWebSocketHandlers): () => void {
           handlers.onSnapshot(msg.nodes);
         } else if (msg.type === 'node_update' && msg.node) {
           handlers.onNodeUpdate(msg.node);
+        } else if (msg.type === 'node_created' && msg.node) {
+          handlers.onNodeCreated?.(msg.node);
+        } else if (msg.type === 'node_updated' && msg.node) {
+          handlers.onNodeUpdated?.(msg.node);
+        } else if (msg.type === 'node_deleted' && msg.node_id) {
+          handlers.onNodeDeleted?.(msg.node_id);
+        } else if (msg.type === 'alert_event' && msg.alert) {
+          handlers.onAlertEvent?.(msg.alert);
         }
       } catch {
         // ignore malformed frames
@@ -259,11 +355,27 @@ export function connectUIWebSocket(handlers: UIWebSocketHandlers): () => void {
         handlers.onAuthError?.();
         return;
       }
-      scheduleReconnect();
+
+      // On unexpected close (e.g. code 1006 after logout or password change),
+      // probe /api/auth/me to detect revoked/expired session cleanly.
+      api
+        .me()
+        .then(() => {
+          if (!closedByCaller) scheduleReconnect();
+        })
+        .catch((err) => {
+          if (closedByCaller) return;
+          if (err instanceof ApiError && err.status === 401) {
+            handlers.onStatusChange('disconnected');
+            handlers.onAuthError?.();
+          } else {
+            scheduleReconnect();
+          }
+        });
     };
 
     ws.onerror = () => {
-      // onclose will trigger reconnect
+      // onclose will handle reconnect or auth check
     };
   };
 

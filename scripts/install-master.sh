@@ -39,16 +39,54 @@ case "${ARCH_RAW}" in
   *) echo "Error: unsupported architecture '${ARCH_RAW}'." >&2; exit 1 ;;
 esac
 
+BIN_NAME="vps-master-linux-${ARCH}"
 if [[ "${VERSION}" == "latest" ]]; then
-  DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/vps-master-linux-${ARCH}"
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-  DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/vps-master-linux-${ARCH}"
+  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+DOWNLOAD_URL="${BASE_URL}/${BIN_NAME}"
+CHECKSUMS_URL="${BASE_URL}/checksums.txt"
 
-echo "[1/5] Downloading vps-master (linux/${ARCH}) from ${DOWNLOAD_URL}..."
-TMP_BIN="$(mktemp)"
-curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_BIN}"
-chmod 0755 "${TMP_BIN}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+verify_sha256() {
+  local file_path="$1"
+  local checksums_file="$2"
+  local expected_name="$3"
+
+  local expected_hash
+  expected_hash="$(awk -v name="${expected_name}" '$2 == name || $2 == ("*" name) { print $1; exit }' "${checksums_file}")"
+  if [[ -z "${expected_hash}" ]]; then
+    echo "Error: checksum for '${expected_name}' not found in checksums.txt." >&2
+    return 1
+  fi
+
+  local actual_hash
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_hash="$(sha256sum "${file_path}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_hash="$(shasum -a 256 "${file_path}" | awk '{print $1}')"
+  else
+    echo "Error: neither sha256sum nor shasum is installed; cannot verify binary checksum." >&2
+    return 1
+  fi
+
+  if [[ "${actual_hash}" != "${expected_hash}" ]]; then
+    echo "Error: SHA-256 mismatch for ${expected_name}!" >&2
+    echo "  Expected: ${expected_hash}" >&2
+    echo "  Actual:   ${actual_hash}" >&2
+    return 1
+  fi
+  echo "SHA-256 verified (${expected_name}: ${actual_hash})."
+}
+
+echo "[1/5] Downloading vps-master (linux/${ARCH}) and checksums.txt from ${BASE_URL}..."
+curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${BIN_NAME}"
+curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
+verify_sha256 "${TMP_DIR}/${BIN_NAME}" "${TMP_DIR}/checksums.txt" "${BIN_NAME}"
+chmod 0755 "${TMP_DIR}/${BIN_NAME}"
 
 echo "[2/5] Creating non-root system user '${SERVICE_USER}' and data directory..."
 if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
@@ -58,10 +96,12 @@ mkdir -p "${DATA_DIR}"
 chown "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
 chmod 0750 "${DATA_DIR}"
 
-echo "[3/5] Installing binary to ${BIN_PATH}..."
-mv "${TMP_BIN}" "${BIN_PATH}"
-chown root:root "${BIN_PATH}"
-chmod 0755 "${BIN_PATH}"
+echo "[3/5] Installing binary atomically to ${BIN_PATH}..."
+TMP_INSTALL="$(mktemp "${BIN_PATH}.XXXXXX")"
+mv -f "${TMP_DIR}/${BIN_NAME}" "${TMP_INSTALL}"
+chown root:root "${TMP_INSTALL}"
+chmod 0755 "${TMP_INSTALL}"
+mv -f "${TMP_INSTALL}" "${BIN_PATH}"
 
 echo "[4/5] Installing hardened systemd unit /etc/systemd/system/vps-master.service..."
 cat <<EOF >/etc/systemd/system/vps-master.service
@@ -74,8 +114,7 @@ Wants=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-Environment=TRUST_PROXY=true
-ExecStart=${BIN_PATH} --listen ${LISTEN_ADDR} --db ${DATA_DIR}/vps-monitor.db --trust-proxy
+ExecStart=${BIN_PATH} --listen ${LISTEN_ADDR} --db ${DATA_DIR}/vps-monitor.db --proxy-mode cloudflare
 Restart=on-failure
 RestartSec=3
 
@@ -92,9 +131,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 WantedBy=multi-user.target
 EOF
 
-echo "[5/5] Enabling and starting vps-master..."
+echo "[5/5] Enabling and restarting vps-master..."
 systemctl daemon-reload
-systemctl enable --now vps-master
+systemctl enable vps-master
+systemctl restart vps-master
 
 cat <<EOF
 

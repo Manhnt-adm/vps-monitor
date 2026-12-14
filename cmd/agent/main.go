@@ -20,12 +20,14 @@ func main() {
 	var (
 		masterURL   string
 		token       string
+		diskPath    string
 		interval    time.Duration
 		showVersion bool
 	)
 
 	flag.StringVar(&masterURL, "master", os.Getenv("VPSMON_MASTER"), "Master server URL (env: VPSMON_MASTER)")
 	flag.StringVar(&token, "token", os.Getenv("VPSMON_TOKEN"), "Agent bearer token (env: VPSMON_TOKEN)")
+	flag.StringVar(&diskPath, "disk-path", os.Getenv("VPSMON_DISK_PATH"), "Disk path to monitor (env: VPSMON_DISK_PATH; auto-detected on Termux/Android)")
 	flag.DurationVar(&interval, "interval", defaultInterval, "Telemetry sampling and push interval")
 	flag.BoolVar(&showVersion, "version", false, "Print agent version and exit")
 	flag.Parse()
@@ -60,7 +62,10 @@ func main() {
 		Interval:  interval,
 	}
 
-	if err := Run(ctx, cfg, collector.New()); err != nil {
+	col := collector.NewWithOptions(collector.Options{
+		DiskPath: diskPath,
+	})
+	if err := Run(ctx, cfg, col); err != nil {
 		log.Fatalf("vps-agent failed: %v", err)
 	}
 }
